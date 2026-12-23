@@ -70,6 +70,7 @@ import {
 } from "./decide.ts";
 import { LEASE_COMMANDS, type RunViews, runDomain, SYSTEM } from "./domain.ts";
 import { branchAgent, isBranchLease, matchesBranchLease, runStreamOfLease } from "./fanout.ts";
+import { GATE_EVIDENCE, gateEvidenceOf } from "./gate-evidence.ts";
 import { executionStages } from "./loop.ts";
 import {
   checkConnections,
@@ -252,6 +253,8 @@ export function workflowEngine(options: WorkflowEngineOptions) {
   const clock = options.clock ?? Date.now;
   const configs = new Map<string, CompiledWorkflow>();
   const contents = new Map<string, unknown>();
+  /** Byte lengths of the gate evidence blobs `prepare` loaded (issue #384). */
+  const sizes = new Map<string, number>();
   const stats = new Map<string, ChangeStats>();
   const approvalDescribeRetryAt = new Map<string, number>();
   /** Each spawned run's lineage as last read (P2-40b), until the run ends. */
@@ -263,7 +266,11 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     ...(options.handoffs && { handoffs: options.handoffs }),
     ...(options.calendars && { calendars: options.calendars }),
     configs,
-    contents: { get: (h) => contents.get(h), stats: (h) => stats.get(h) },
+    contents: {
+      get: (h) => contents.get(h),
+      stats: (h) => stats.get(h),
+      size: (h) => sizes.get(h),
+    },
     lineage: { get: (runId) => lineage.get(runId) },
     approvals: options.approvals,
     budget: options.budget,
@@ -434,6 +441,39 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     }
   }
 
+  /**
+   * Loads the labelled report evidence of the run's latest gate pass (issue #384): a gate stage
+   * that declares outputs publishes them from it, and the decider checks each blob is stored, how
+   * big it is, and, for JSON, its content.
+   */
+  async function learnEvidence(v: RunView) {
+    const passId = v.lastPassId;
+    const pass = passId === undefined ? undefined : v.passes[passId];
+    if (passId === undefined || !pass) return;
+    // Only a pass of a gate stage that publishes outputs reads them: other runs pay nothing.
+    const stage = configs
+      .get(v.configDigest)
+      ?.definition.spec.stages.find((s) => s.id === pass.stage.id);
+    if (stage?.kind !== "gate" || !stage.outputs?.length) return;
+    const views = (await core.projections(runStream(v.runId))) as Record<string, unknown>;
+    const byGate = gateEvidenceOf(views[GATE_EVIDENCE], v.runId)?.[passId];
+    if (!byGate) return;
+    for (const byLabel of Object.values(byGate))
+      for (const list of Object.values(byLabel))
+        for (const { hash } of list) {
+          if (sizes.has(hash)) continue;
+          const blob = await options.blobs.get(hash);
+          if (!blob) continue;
+          sizes.set(hash, blob.content.byteLength);
+          if (contents.has(hash) || blob.content.byteLength > MAX_JSON_BYTES) continue;
+          try {
+            contents.set(hash, JSON.parse(new TextDecoder().decode(blob.content)));
+          } catch {
+            // Not JSON: an output that declares a schema is refused as unreadable.
+          }
+        }
+  }
+
   async function describe(
     change: (ProducedArtifact & { git: GitChange }) | undefined,
     forApproval = false,
@@ -470,6 +510,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       ...Object.values(v.artifacts),
       ...v.versions.filter((a) => a.type === TASKS_TYPE),
     ]);
+    await learnEvidence(v);
     const changes = new Map<string, { artifact: ArtifactRecord; forApproval: boolean }>();
     const head = currentChange(v);
     if (head) changes.set(head.hash, { artifact: head, forApproval: false });
@@ -765,6 +806,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
       const views = (await core.projections(runStream(runId))) as Record<string, unknown>;
       const policy = deps.teamPolicy ? (deps.teamPolicy.view(views) ?? { version: 0 }) : undefined;
       const resolutions = resolutionsOf(views[RESOLUTIONS], runId);
+      const gateEvidence = gateEvidenceOf(views[GATE_EVIDENCE], runId);
       return decideRun(
         body,
         views.run as RunView | null,
@@ -779,6 +821,7 @@ export function workflowEngine(options: WorkflowEngineOptions) {
           book: budgetBookOf(views[BUDGET_BOOK]),
           ...(correlationId === undefined ? {} : { correlationId }),
           ...(resolutions ? { resolutions } : {}),
+          ...(gateEvidence ? { gateEvidence } : {}),
         },
       );
     },

@@ -339,6 +339,100 @@ describe("simulate", () => {
     ]);
   });
 
+  // Issue #384: a meta.improve-shaped workflow, whose first stage is a gate over no input.
+  const improve = async () => {
+    const factory = await compileWith([
+      {
+        file: ".factory/workflows/acme.improve.yaml",
+        data: {
+          apiVersion: "factory/v1beta1",
+          kind: "WorkflowTemplate",
+          metadata: { name: "acme.improve", version: 1 },
+          spec: {
+            artifacts: {
+              findings: { type: "meta/findings" },
+              proposal: { type: "git/change" },
+              eval_report: { type: "meta/eval_report" },
+            },
+            stages: [
+              {
+                id: "mine",
+                kind: "gate",
+                gates: ["mine_ledger"],
+                outputs: ["findings"],
+                on_fail: "no_op",
+              },
+              { id: "propose", kind: "agent", inputs: ["mine.findings"], outputs: ["proposal"] },
+              {
+                id: "evaluate",
+                kind: "gate",
+                input: "proposal",
+                gates: ["replay_eval"],
+                outputs: ["eval_report"],
+                on_fail: "no_op",
+              },
+              { id: "approve", kind: "approval", policy: "owners" },
+              {
+                id: "apply",
+                kind: "effect",
+                input: "proposal",
+                effector: "github.open_pull_request",
+              },
+            ],
+            gates: {
+              mine_ledger: { kind: "builtin.ledger_mine", enforcement: "hard_mandatory" },
+              replay_eval: { kind: "builtin.replay_eval", enforcement: "hard_mandatory" },
+            },
+            approvals: {
+              owners: {
+                approvers: { static: ["user:reviewer"] },
+                binds_to: ["proposal", "eval_report"],
+              },
+            },
+          },
+        },
+      },
+    ]);
+    const w = factory.get("acme.improve");
+    if (!w) throw new Error("no workflow");
+    return w;
+  };
+
+  it("walks past gate stages that publish their declared outputs", async () => {
+    const result = await simulate(
+      await improve(),
+      { title: "Weekly improvement", repo: "acme/app" },
+      {
+        gateOutputs: { mine: { findings: { findings: [{ fingerprint: "flaky" }] } } },
+        approvals: { approve: ["approve"] },
+      },
+    );
+    expect(path(result)).toEqual(["mine#1", "propose#1", "evaluate#1", "approve#1", "apply#1"]);
+    expect(result.status).toBe("succeeded");
+    const published = result.events
+      .filter((e) => e.type === "artifact.recorded")
+      .map(
+        (e) =>
+          (e.payload as { manifest: { name: string; producedBy: { stage: { id: string } } } })
+            .manifest,
+      )
+      .map((m) => `${m.producedBy.stage.id}.${m.name}`);
+    expect(published).toEqual(
+      expect.arrayContaining(["mine.findings", "propose.proposal", "evaluate.eval_report"]),
+    );
+    expect(result.replayMatches).toBe(true);
+  });
+
+  it("rejects gateOutputs for a stage that publishes nothing, or an output it doesn't declare", async () => {
+    const w = await improve();
+    expect(
+      scenarioNameErrors(w, { gateOutputs: { propose: {}, mine: { findings: {}, other: {} } } }),
+    ).toEqual([
+      "gateOutputs.propose: no gate stage with outputs in this workflow",
+      "gateOutputs.mine.other: not an output of gate stage mine",
+    ]);
+  });
+
   it("accepts scripting the implicit github.revert of a verify_live rollback", async () => {
     const w = await workflow();
     // dev.issue-to-pr's verify_live is on_fail: rollback, with no revert effect stage.

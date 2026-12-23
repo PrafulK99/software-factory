@@ -81,6 +81,7 @@ import {
   passGatesOf,
 } from "./fanout.ts";
 import { DEFAULT_OBSERVED_FORGE, effectForge } from "./forge-effects.ts";
+import { inputlessSubject } from "./gate-subject.ts";
 import type { ForgeObserver } from "./observe.ts";
 import { RESOLUTIONS, resolutionsOf } from "./resolutions.ts";
 import {
@@ -873,7 +874,11 @@ export function createScheduler(options: SchedulerOptions) {
     const config = engine.config(v.configDigest);
     const change = gitChangeOf(v, pass?.artifactHash);
     if (!pass || !config) return false;
-    const subject = v.versions.find((a) => a.hash === pass.artifactHash);
+    // A gate stage over no input checks its stand-in (issue #384), which is no run artifact.
+    const standIn = inputlessSubject(v.runId, pass.stage);
+    const subject =
+      v.versions.find((a) => a.hash === pass.artifactHash) ??
+      (pass.artifactHash === standIn.hash ? standIn : undefined);
     // A fanout's branch runs the fanout's gates (and its judge); its merge, the merge's.
     const gates = passGatesOf(config.definition.spec.stages, pass.stage);
     const controller = new AbortController();

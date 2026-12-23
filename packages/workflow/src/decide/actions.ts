@@ -9,6 +9,7 @@ import {
   type Stage,
   type StageInstance,
 } from "@agentrail/contracts";
+import { inputlessSubject } from "../gate-subject.ts";
 import {
   type ApprovalRecord,
   type Current,
@@ -71,6 +72,17 @@ function formatGuidanceMessage(
     return `- ${c.path}:${range}${side}: ${c.body}`;
   });
   return base ? `${base}\n\n${lines.join("\n")}` : lines.join("\n");
+}
+
+/**
+ * Whether `hash` is what `pass` checks and still the version a person decides on: the run's
+ * current change, or, while the run has none, the stand-in of a gate stage over no input (issue
+ * #384).
+ */
+function currentSubject(m: DecisionContext, pass: PassRecord, hash: string): boolean {
+  if (pass.artifactHash !== hash) return false;
+  const change = currentChange(m.s);
+  return change ? change.hash === hash : hash === inputlessSubject(m.s.runId, pass.stage).hash;
 }
 
 export function act(
@@ -293,10 +305,7 @@ export function act(
       )
         refuse("not_applicable", "Waivers apply to a run blocked on a gate.");
       const pass = m.s.passes[(cur as { passId: string }).passId] as PassRecord;
-      if (
-        pass.artifactHash !== action.artifactHash ||
-        currentChange(m.s)?.hash !== action.artifactHash
-      )
+      if (!currentSubject(m, pass, action.artifactHash))
         refuse("stale_binding", "That version is no longer the current one.");
       const enforcement = enforcementOf(m, pass, action.gate);
       if (enforcement !== "soft_mandatory")
@@ -327,11 +336,7 @@ export function act(
       if (cur.kind !== "inconclusive")
         refuse("not_applicable", "The run isn't waiting on an inconclusive gate.");
       const pass = m.s.passes[(cur as { passId: string }).passId] as PassRecord | undefined;
-      if (
-        !pass ||
-        pass.artifactHash !== action.artifactHash ||
-        currentChange(m.s)?.hash !== action.artifactHash
-      )
+      if (!pass || !currentSubject(m, pass, action.artifactHash))
         refuse("stale_binding", "That version is no longer the current one.");
       const p = pass as PassRecord;
       // Only a gate that ran on this version and couldn't decide can be settled.

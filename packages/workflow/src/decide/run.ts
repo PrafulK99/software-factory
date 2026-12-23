@@ -54,6 +54,7 @@ import type { Actor, AgentStage, FactoryEvent } from "@agentrail/contracts";
 import type { Json } from "@agentrail/core";
 import type { CompiledWorkflow } from "../compile.ts";
 import type { BudgetBook, DirectoryView, TeamPolicyView } from "../contract.ts";
+import type { GateEvidenceOfRun } from "../gate-evidence.ts";
 import { issueStatus } from "../issue-status.ts";
 import { type RunView, TERMINAL } from "../state.ts";
 import { ownerOf } from "./access.ts";
@@ -145,6 +146,7 @@ export function decideRun(
     teamPolicy?: TeamPolicyView;
     book?: BudgetBook;
     resolutions?: Record<string, Record<string, "pass" | "fail">>;
+    gateEvidence?: GateEvidenceOfRun;
     /** The key of the command being decided (P2-40b): a live guidance's id is made from it. */
     key?: string;
     correlationId?: string;
@@ -200,6 +202,7 @@ export function decideRun(
     ...(extra.teamPolicy ? { teamPolicy: extra.teamPolicy } : {}),
     ...(extra.book ? { book: extra.book } : {}),
     ...(extra.resolutions ? { resolutions: extra.resolutions } : {}),
+    ...(extra.gateEvidence ? { gateEvidence: extra.gateEvidence } : {}),
     ...(extra.key === undefined ? {} : { key: extra.key }),
     ...(extra.correlationId === undefined ? {} : { correlationId: extra.correlationId }),
     ...(extra.leases === undefined ? {} : { leases: extra.leases }),

@@ -298,8 +298,16 @@ export type DomainDeps = {
   restrictedRecorder?: import("./artifacts.ts").RestrictedArtifactRecorder;
   /** Run configurations by `configDigest`. The engine loads a run's before deciding for it. */
   configs: { get(digest: string): CompiledWorkflow | undefined };
-  /** JSON content of artifacts by hash (triage results), and change stats by change hash. */
-  contents: { get(hash: string): unknown; stats(hash: string): ChangeStats | undefined };
+  /**
+   * JSON content of artifacts by hash (triage results), and change stats by change hash. `size`:
+   * the byte length of a blob the engine loaded, which a gate stage publishes as an output (issue
+   * #384); undefined when the blob isn't stored or wasn't loaded.
+   */
+  contents: {
+    get(hash: string): unknown;
+    stats(hash: string): ChangeStats | undefined;
+    size?(hash: string): number | undefined;
+  };
   approvals: EngineApprovalPolicies;
   budget: BudgetPolicy;
   /**

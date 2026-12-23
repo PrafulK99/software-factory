@@ -45,6 +45,7 @@ import {
 import { type ControlHold, foldControl } from "./decide/control.ts";
 import { foldReview, type ReviewRecord } from "./decide/review-previews.ts";
 import { type BlackboardNote, parseIntegrateTimer } from "./fanout.ts";
+import { inputlessSubject } from "./gate-subject.ts";
 import { CHECKING_CONNECTIONS, parsePreflightTimer } from "./preflight.ts";
 import { parseConflictTimer } from "./reservations.ts";
 import { parseSpawnTimer } from "./spawn.ts";
@@ -816,10 +817,16 @@ export function reduceRun(
             (a) => a.type === "git/change" && a.stage.id === p.stage?.id,
           ) ??
           currentChange(s);
+        // A gate stage over no input checks a stand-in derived from its instance (issue #384).
+        // Older logs never reached here without a change: admission blocked such a stage.
+        const subject =
+          change === undefined && s.kinds[p.stage.id] === "gate"
+            ? inputlessSubject(s.runId, p.stage)
+            : undefined;
         s.passes[passId] = {
           passId,
           stage: p.stage,
-          artifactHash: change?.hash ?? "",
+          artifactHash: change?.hash ?? subject?.hash ?? "",
           trigger: p.reason ?? "submitted",
           results: {},
         };

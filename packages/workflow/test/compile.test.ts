@@ -53,6 +53,56 @@ describe("compileFactory", () => {
     ]);
   });
 
+  // Issue #384: a gate stage publishes reports its gates produced, never a change.
+  const gateOutputs = (outputs: string[], inputs: string[]) =>
+    compileFactory(
+      [
+        factoryYaml(),
+        runnerYaml,
+        wf(".factory/workflows/mine.yaml", {
+          metadata: { name: "mine", version: 1 },
+          spec: {
+            artifacts: { change: { type: "git/change" }, findings: { type: "meta/findings" } },
+            stages: [
+              { id: "mine", kind: "gate", gates: ["mine_ledger"], outputs },
+              {
+                id: "use",
+                kind: "agent",
+                ...(inputs.length ? { inputs } : {}),
+                outputs: ["change"],
+              },
+            ],
+            gates: { mine_ledger: { kind: "builtin.ledger_mine", enforcement: "hard_mandatory" } },
+          },
+        }),
+      ],
+      { loadAgent },
+    );
+
+  it("accepts a gate stage's declared output as a qualified agent input", async () => {
+    const result = await gateOutputs(["findings"], ["mine.findings"]);
+    expect(result.ok ? [] : result.error).toEqual([]);
+  });
+
+  it("refuses an undeclared or git/change gate stage output", async () => {
+    const result = await gateOutputs(["nosuch", "change"], []);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.map(({ path, code }) => [path, code])).toEqual([
+      ["/spec/stages/0/outputs/0", "unknown-artifact"],
+      ["/spec/stages/0/outputs/1", "gate-output-type"],
+    ]);
+  });
+
+  it("refuses an input naming an output the gate stage doesn't declare", async () => {
+    const result = await gateOutputs(["findings"], ["mine.change"]);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.map(({ path, code }) => [path, code])).toEqual([
+      ["/spec/stages/1/inputs/0", "unknown-output"],
+    ]);
+  });
+
   for (const producer of ["earlier", "consumer", "later"]) {
     it(`checks the stage order for an input from ${producer}`, async () => {
       const result = await compileFactory(

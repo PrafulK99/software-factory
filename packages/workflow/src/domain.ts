@@ -80,6 +80,7 @@ import {
   parseIntegrateTimer,
 } from "./fanout.ts";
 import { isForgeEffect } from "./forge-effects.ts";
+import { GATE_EVIDENCE, gateEvidenceOf, gateEvidenceProjection } from "./gate-evidence.ts";
 import { isPreflightJob, type PreflightJob, parsePreflightTimer } from "./preflight.ts";
 import { RESOLUTIONS, resolutionsOf, resolutionsProjection } from "./resolutions.ts";
 import {
@@ -109,6 +110,7 @@ export type RunViews = {
   active: Json;
   budget: Json;
   resolutions: Json;
+  gateEvidence: Json;
 };
 
 export const SYSTEM = {
@@ -254,6 +256,7 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       },
       [BUDGET_BOOK]: budgetBookProjection,
       [RESOLUTIONS]: resolutionsProjection,
+      [GATE_EVIDENCE]: gateEvidenceProjection,
     },
     // A live `guide` goes only to attempts whose lease is live in core's table (P2-R1 M7): the
     // keys of the run's leased attempts, whose rows core reads in the deciding transaction.
@@ -278,6 +281,7 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
       const read = views as Readonly<Record<string, unknown>>;
       const policy = deps.teamPolicy ? (deps.teamPolicy.view(read) ?? { version: 0 }) : undefined;
       const resolutions = resolutionsOf(read[RESOLUTIONS], command.stream.slice(4));
+      const gateEvidence = gateEvidenceOf(read[GATE_EVIDENCE], command.stream.slice(4));
       const projected = views.run as unknown as RunView | null;
       const pinned = projected && deps.configs.get(projected.configDigest);
       const input = command.body as unknown as RunCommand;
@@ -301,6 +305,7 @@ export function runDomain(deps: DomainDeps): Domain<Json, RunViews> {
           ...(policy ? { teamPolicy: policy } : {}),
           book: bookIn(read),
           ...(resolutions ? { resolutions } : {}),
+          ...(gateEvidence ? { gateEvidence } : {}),
           reviews:
             views.reviewQueue as unknown as import("./decide/review-previews.ts").ReviewRecord[],
           waitClock: clockFor(views.waitClocks, command.stream),

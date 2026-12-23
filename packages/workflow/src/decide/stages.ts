@@ -125,13 +125,22 @@ export function enter(
       status(m, "running", { reason: "stage_started", stage: instance });
       emit(m, "stage.started", { runId: m.s.runId, stage: instance, kind: "gate" });
       const input = gateStageInput(m, stage);
-      if (typeof input === "string" || (input === undefined && !currentChange(m.s))) {
+      const inputless = input === undefined && !currentChange(m.s);
+      // A gate stage that names no input and finds no change runs over nothing only when it
+      // publishes outputs its gates produce (issue #384), and never with a judge: it would have
+      // nothing to judge.
+      const judge = inputless ? judgeGateOf(m, stage) : undefined;
+      const runsInputless =
+        inputless && stage.input === undefined && (stage.outputs?.length ?? 0) > 0 && !judge;
+      if (typeof input === "string" || (inputless && !runsInputless)) {
         block(
           m,
           "policy_denied",
           typeof input === "string"
             ? `Gate stage ${stage.id} checks ${input}, which no stage has produced.`
-            : `Gate stage ${stage.id} has no change to check.`,
+            : judge !== undefined && stage.input === undefined && (stage.outputs?.length ?? 0) > 0
+              ? `Gate stage ${stage.id} has no input for its llm_judge gate ${judge} to judge.`
+              : `Gate stage ${stage.id} has no change to check.`,
           { stage: instance },
         );
         return "blocked";
@@ -158,6 +167,11 @@ export function enter(
       });
       return "blocked";
   }
+}
+
+/** The first of a gate stage's gates that is an `llm_judge`, by name. */
+function judgeGateOf(m: DecisionContext, stage: GateStage): string | undefined {
+  return stage.gates.find((g) => m.config.gates[g]?.kind === "llm_judge");
 }
 
 /**

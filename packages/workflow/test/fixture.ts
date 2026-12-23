@@ -32,6 +32,7 @@ import {
   replayStore,
   type SchedulerOptions,
   type ScriptedEffectors,
+  type ScriptedGatesOptions,
   SIMULATED,
   scriptedEffectors,
   scriptedExecutor,
@@ -112,6 +113,8 @@ export type SetupOptions = {
   gatesByStage?: Record<string, GateScript[]>;
   /** The workflow whose gate specs the scripted gates record kinds and enforcement from. */
   specsFrom?: string;
+  /** What gate stages that declare outputs publish, per stage (issue #384). */
+  gateOutputs?: ScriptedGatesOptions["outputs"];
   /** What each attempt says it did, per agent stage or `<stage id>.<branch>`. */
   summaries?: Record<string, string>;
   effects?: Record<string, EffectScript[]>;
@@ -195,6 +198,7 @@ export async function setup(options: SetupOptions = {}) {
     ...(options.gates ? { script: options.gates } : {}),
     ...(options.gatesByStage ? { byStage: options.gatesByStage } : {}),
     ...(workflow ? { specs: workflow.gates } : {}),
+    ...(options.gateOutputs ? { outputs: options.gateOutputs } : {}),
     ...(options.recordGates === false
       ? {}
       : { record: (runId, facts) => engine.recordGateEvents(runId, facts) }),

@@ -10,6 +10,7 @@ import type { Fact, Json } from "@agentrail/core";
 import { type ChangeStats, NO_CHANGE, scopeOf, UNKNOWN_CHANGE } from "../cel.ts";
 import type { CompiledWorkflow } from "../compile.ts";
 import type { ApprovalPolicies, BudgetBook, DirectoryView, TeamPolicyView } from "../contract.ts";
+import type { GateEvidenceOfRun } from "../gate-evidence.ts";
 import { loopBody, loopScope } from "../loop.ts";
 import {
   currentChange,
@@ -45,6 +46,12 @@ export type DecisionContext = {
    * is `perStream` and so never gets a version-bump fold over a store from before this existed.
    */
   resolutions?: Record<string, Record<string, "pass" | "fail">>;
+  /**
+   * This run's labelled gate evidence, by pass then gate then label (issue #384): the command's
+   * transaction read it from the `gateEvidence` global projection, for the same reason as
+   * `resolutions`. A gate stage that declares outputs publishes them from it.
+   */
+  gateEvidence?: GateEvidenceOfRun;
   /**
    * A person's `retry` of a block (P2-R3d M1): a merge's statistics the log records as `unknown`
    * are read again for this decision, from this process's description of the change made while

@@ -79,6 +79,11 @@ export type Scenario = {
    * for its merge. Taken before `gates`, which parallel branches would reach in any order.
    */
   branchGates?: Record<string, GateScript[]>;
+  /**
+   * What each gate stage that declares outputs publishes, by stage id then output name (issue
+   * #384). Missing outputs publish an empty JSON object, so the run walks on past the stage.
+   */
+  gateOutputs?: Record<string, Record<string, unknown>>;
   /** A partitioned fanout's merges, in order. Missing entries merge cleanly. */
   integrations?: IntegrateScript[];
   /** What each attempt says it did, per agent stage or `<stage id>.<branch>`. */
@@ -167,6 +172,17 @@ export function scenarioNameErrors(workflow: CompiledWorkflow, scenario: Scenari
     return passGatesOf(specStages, { id: key, attempt: 1 }).length > 0;
   };
   const errors: string[] = [];
+  // A gate stage's published outputs (issue #384): only the outputs a gate stage declares.
+  for (const [key, outputs] of Object.entries(scenario.gateOutputs ?? {})) {
+    const stage = stages.find((s) => s.id === key);
+    if (stage?.kind !== "gate" || !stage.outputs?.length) {
+      errors.push(`gateOutputs.${key}: no gate stage with outputs in this workflow`);
+      continue;
+    }
+    for (const name of Object.keys(outputs))
+      if (!stage.outputs.includes(name))
+        errors.push(`gateOutputs.${key}.${name}: not an output of gate stage ${key}`);
+  }
   const check = (
     field: string,
     keys: string[] | undefined,
@@ -268,6 +284,14 @@ export async function simulate(
       ...(scenario.branchGates ? { byStage: scenario.branchGates } : {}),
       ...(scenario.replayGate ? { replayGate: scenario.replayGate } : {}),
       specs: workflow.gates,
+      outputs: (stage) => {
+        const st = executionStages(workflow.definition.spec.stages).find((s) => s.id === stage.id);
+        if (st?.kind !== "gate" || !st.outputs?.length) return undefined;
+        const given = scenario.gateOutputs?.[stage.id] ?? {};
+        return Object.fromEntries(
+          st.outputs.map((o) => [o, Object.hasOwn(given, o) ? given[o] : {}]),
+        );
+      },
       record: (runId, facts) => engine.recordGateEvents(runId, facts),
     }),
     effectors,

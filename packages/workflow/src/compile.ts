@@ -852,7 +852,7 @@ async function compileOne(
         continue;
       }
       const outputs =
-        source.kind === "agent"
+        source.kind === "agent" || source.kind === "gate"
           ? source.outputs
           : source.kind === "fanout"
             ? source.stage.outputs
@@ -1007,6 +1007,23 @@ async function compileOne(
       const gateRunner = stage.runner ?? spec.defaults?.runner ?? ctx.factoryDefaults.runner;
       if (stage.runner || gateRunner === "bench") runner(gateRunner, at(i, "runner"));
       for (const [j, g] of stage.gates.entries()) gate(g, at(i, "gates", j));
+      // A gate stage publishes its outputs from its gates' reports (issue #384): content
+      // artifacts the workflow declares, never a change, which only an agent writes.
+      for (const [j, out] of (stage.outputs ?? []).entries()) {
+        const declared = artifacts[out];
+        if (declared === undefined)
+          ctx.err(
+            at(i, "outputs", j),
+            "unknown-artifact",
+            `output ${out} isn't declared in spec.artifacts`,
+          );
+        else if (declared.type === "git/change")
+          ctx.err(
+            at(i, "outputs", j),
+            "gate-output-type",
+            `gate stage ${stage.id} can't output ${out}: a gate stage publishes reports, not a git/change`,
+          );
+      }
     } else if (stage.kind === "spawn") {
       const target = resolveWorkflow(ctx.workflows, stage.template);
       if (!target)

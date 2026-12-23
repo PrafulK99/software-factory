@@ -1,9 +1,12 @@
-import type { StageInstance } from "@agentrail/contracts";
+import type { GateStage, StageInstance } from "@agentrail/contracts";
+import { artifactProblem } from "../cel.ts";
+import type { ProducedArtifact } from "../contract.ts";
 import { passGatesOf } from "../fanout.ts";
+import { spawnOutputSensitivity } from "../spawn-inputs.ts";
 import type { GateRecord, PassRecord } from "../state.ts";
 import { ownerOf } from "./access.ts";
 import { maxGateRetries, retryAgent } from "./agent-attempt.ts";
-import { stageCompleted } from "./artifacts.ts";
+import { recordArtifact, stageCompleted } from "./artifacts.ts";
 import type { RunCommand } from "./commands.ts";
 import { type DecisionContext, refuse, stageDef, stages } from "./context.ts";
 import { block, status, wait } from "./status.ts";
@@ -180,8 +183,90 @@ export function firstGate(
   );
 }
 
+/**
+ * The outputs a gate stage's cleared pass publishes (issue #384): for each declared output, the one
+ * labelled report a gate whose recorded result on the pass is `pass` produced (an inconclusive gate
+ * a person resolved to a pass counts; a waived one doesn't). Each must be stored, must not become
+ * restricted, and must match its declaration's `schema` when it has one. Why not, when one isn't.
+ */
+function gateOutputs(
+  m: DecisionContext,
+  pass: PassRecord,
+  stage: GateStage,
+): { ok: true; value: ProducedArtifact[] } | { ok: false; error: string; gate: string } {
+  const byGate = m.gateEvidence?.[pass.passId] ?? {};
+  // The gate a block names when no report points at one: the first that passed.
+  const order = pass.gates ?? stage.gates;
+  const first = order.find((g) => pass.results[g]?.result === "pass") ?? order[0] ?? "gates";
+  const decls = m.config.definition.spec.artifacts ?? {};
+  const value: ProducedArtifact[] = [];
+  for (const name of stage.outputs ?? []) {
+    const decl = decls[name];
+    if (!decl || decl.type === "git/change")
+      return {
+        ok: false,
+        error: `Gate stage ${stage.id} can't publish ${name}: it isn't a declared non-git artifact.`,
+        gate: first,
+      };
+    const found = Object.entries(byGate).flatMap(([gate, byLabel]) =>
+      pass.results[gate]?.result === "pass" && Object.hasOwn(byLabel, name)
+        ? (byLabel[name] ?? []).map((e) => ({ gate, ...e }))
+        : [],
+    );
+    const [only] = found;
+    if (only === undefined)
+      return {
+        ok: false,
+        error: `Gate stage ${stage.id} passed, but no passing gate reported its output ${name}.`,
+        gate: first,
+      };
+    if (found.length > 1)
+      return {
+        ok: false,
+        error: `Gate stage ${stage.id} passed, but its gates reported ${name} ${found.length} times.`,
+        gate: only.gate,
+      };
+    const fail = (why: string) => ({
+      ok: false as const,
+      error: `Gate stage ${stage.id} passed, but its output ${name} ${why}.`,
+      gate: only.gate,
+    });
+    const size = m.deps.contents.size?.(only.hash);
+    if (size === undefined) return fail("isn't stored");
+    if (spawnOutputSensitivity(m.s.inputs, decl.sensitivity) === "restricted")
+      return fail("would be restricted, and only agent stages can produce restricted outputs");
+    if (decl.schema !== undefined) {
+      const content = m.deps.contents.get(only.hash);
+      if (content === undefined) return fail("isn't readable JSON of at most 256 KiB");
+      const problem = artifactProblem(name, content, decl.schema);
+      if (problem) return fail(`doesn't match its schema (${problem})`);
+    }
+    value.push({
+      name,
+      type: decl.type,
+      hash: only.hash,
+      sizeBytes: size,
+      ...(only.mediaType === undefined ? {} : { mediaType: only.mediaType }),
+    });
+  }
+  return { ok: true, value };
+}
+
 function passSatisfied(m: DecisionContext, pass: PassRecord) {
   const st = stageDef(m, pass.stage.id);
+  if (st?.kind === "gate" && (st.outputs?.length ?? 0) > 0) {
+    const outputs = gateOutputs(m, pass, st);
+    if (!outputs.ok)
+      return block(m, "gate_error", outputs.error.slice(0, 500), {
+        stage: pass.stage,
+        blocked: { gate: outputs.gate },
+      });
+    // What a gate stage over an input publishes derives from that input.
+    const derivedFrom = m.s.versions.some((v) => v.hash === pass.artifactHash)
+      ? [pass.artifactHash]
+      : [];
+    for (const a of outputs.value) recordArtifact(m, a, pass.stage, derivedFrom);
+  }
   // A fanout's merge passed its gates again: the fanout is done (P2-37).
   if (st?.kind === "gate" || st?.kind === "verify_live" || st?.kind === "fanout")
     stageCompleted(m, pass.stage, "succeeded");
