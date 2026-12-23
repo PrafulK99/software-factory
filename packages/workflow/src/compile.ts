@@ -67,6 +67,7 @@ import { checkCel, isTemplate, scopeOf } from "./cel.ts";
 import type { AgentDefinition, Result, TeamPolicyView } from "./contract.ts";
 import { BRANCH, branchGates } from "./fanout.ts";
 import { applyFloors, type FloorRaise } from "./floors.ts";
+import { NOT_GATE_OUTPUTS } from "./gate-subject.ts";
 import { loopBody, loopLimits, loopScope, splitOutputRef } from "./loop.ts";
 import { type Retention, validRetention, withinRetentionCeiling } from "./retention.ts";
 import { checkRouterExpressions, checkRouterPolicy } from "./router.ts";
@@ -1010,18 +1011,18 @@ async function compileOne(
       // A gate stage publishes its outputs from its gates' reports (issue #384): content
       // artifacts the workflow declares, never a change, which only an agent writes.
       for (const [j, out] of (stage.outputs ?? []).entries()) {
-        const declared = artifacts[out];
+        const declared = Object.hasOwn(artifacts, out) ? artifacts[out] : undefined;
         if (declared === undefined)
           ctx.err(
             at(i, "outputs", j),
             "unknown-artifact",
             `output ${out} isn't declared in spec.artifacts`,
           );
-        else if (declared.type === "git/change")
+        else if (NOT_GATE_OUTPUTS.has(declared.type))
           ctx.err(
             at(i, "outputs", j),
             "gate-output-type",
-            `gate stage ${stage.id} can't output ${out}: a gate stage publishes reports, not a git/change`,
+            `gate stage ${stage.id} can't output ${out}: a gate stage publishes reports, not a ${declared.type}`,
           );
       }
     } else if (stage.kind === "spawn") {

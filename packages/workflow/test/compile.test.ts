@@ -62,7 +62,12 @@ describe("compileFactory", () => {
         wf(".factory/workflows/mine.yaml", {
           metadata: { name: "mine", version: 1 },
           spec: {
-            artifacts: { change: { type: "git/change" }, findings: { type: "meta/findings" } },
+            artifacts: {
+              change: { type: "git/change" },
+              findings: { type: "meta/findings" },
+              transcript: { type: "harness/transcript" },
+              session: { type: "harness/resume" },
+            },
             stages: [
               { id: "mine", kind: "gate", gates: ["mine_ledger"], outputs },
               {
@@ -91,6 +96,25 @@ describe("compileFactory", () => {
     expect(result.error.map(({ path, code }) => [path, code])).toEqual([
       ["/spec/stages/0/outputs/0", "unknown-artifact"],
       ["/spec/stages/0/outputs/1", "gate-output-type"],
+    ]);
+  });
+
+  it("refuses a harness transcript or resume bundle as a gate stage output", async () => {
+    const result = await gateOutputs(["transcript", "session"], []);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.map(({ path, code }) => [path, code])).toEqual([
+      ["/spec/stages/0/outputs/0", "gate-output-type"],
+      ["/spec/stages/0/outputs/1", "gate-output-type"],
+    ]);
+  });
+
+  it("reads only declared artifacts, never an inherited member such as constructor", async () => {
+    const result = await gateOutputs(["constructor"], []);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.map(({ path, code }) => [path, code])).toEqual([
+      ["/spec/stages/0/outputs/0", "unknown-artifact"],
     ]);
   });
 

@@ -29,10 +29,8 @@ it("exercises the recorded meta mining, sealed replay, independent merge and rev
 // Recorded inputs (issue #384): the evaluators are injected here; wiring them into the meta
 // pack's composition is a later slice. The ledger row and replay cassettes follow the adapter
 // acceptance script (packages/evals/src/meta/test/acceptance.ts).
-const example = JSON.parse(
-  readFileSync(new URL("examples/ledger/ledger.jsonl", `file://${root}`), "utf8").split("\n")[0] ??
-    "",
-) as LedgerEntry;
+const ledger = new URL("../../../../examples/ledger/ledger.jsonl", import.meta.url);
+const example = JSON.parse(readFileSync(ledger, "utf8").split("\n")[0] ?? "") as LedgerEntry;
 const reverted = { ...example, outcome: { ...example.outcome, value: "reverted" as const } };
 const lineage = new Map([
   [reverted.runId, { classification: "unrestricted" as const, parents: [] }],

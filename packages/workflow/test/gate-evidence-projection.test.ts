@@ -87,6 +87,41 @@ describe("the gateEvidence fold", () => {
     expect(reduceGateEvidence(kept, other)).toBe(kept);
   });
 
+  it("keeps only labels an output can have, as own keys, whatever an old log spells", () => {
+    const run = "constructor";
+    const passId = `${run}:mine:1:pass1`;
+    const state = fold([
+      result(
+        "constructor",
+        "pass",
+        [
+          { hash: H(1), kind: "report", label: "constructor" },
+          { hash: H(2), kind: "report", label: "__proto__" },
+          { hash: H(3), kind: "report", label: "toString" },
+          { hash: H(4), kind: "report", label: "Findings report" },
+          { hash: H(5), kind: "report", label: "hasOwnProperty" },
+        ],
+        passId,
+        run,
+      ),
+      result(
+        "__proto__",
+        "pass",
+        [{ hash: H(6), kind: "report", label: "__proto__" }],
+        passId,
+        run,
+      ),
+    ]);
+    const byGate = gateEvidenceOf(state, run)?.[passId];
+    expect(byGate).toEqual({ constructor: { constructor: [{ hash: H(1) }] } });
+    expect(Object.hasOwn(byGate?.constructor ?? {}, "constructor")).toBe(true);
+    expect(Object.getPrototypeOf(byGate?.constructor)).toBe(Object.prototype);
+    expect(({} as Record<string, unknown>).constructor).toBe(Object);
+    // Nothing inherited reads as a run, pass or label.
+    expect(gateEvidenceOf(EMPTY_GATE_EVIDENCE, "constructor")).toBeUndefined();
+    expect(gateEvidenceOf(state, "toString")).toBeUndefined();
+  });
+
   it("holds exactly the last result's labelled reports of each gate (property)", () => {
     const ref = fc.record({
       hash: fc.integer({ min: 1, max: 6 }).map(H),
@@ -181,6 +216,53 @@ const reporting: FactoryDocument = {
     },
   },
 };
+
+describe("gateEvidence over an old log with labels that spell object members", () => {
+  it("folds them without throwing, keeps the identifier ones, and replays with no drift", async () => {
+    const store = memoryStore();
+    const blobs = memoryBlobStore();
+    // The run blocks at its gate stage, which nothing reported to: its pass stays readable.
+    const old = await setup({
+      store: beforeTheGateEvidence(store),
+      blobs,
+      docs: [reporting],
+      specsFrom: "acme.reporting",
+      gateOutputs: () => ({ findings: {} }),
+      gatesByStage: { mine: [{ outcome: "satisfied", reportedBy: [] }] },
+    });
+    const runId = await old.submit({ workflow: "acme.reporting" });
+    await old.drain();
+    const recorded = (await old.events(runId)).find((e) => e.type === "gate.result_recorded");
+    if (!recorded) throw Error("no gate result");
+    const payload = recorded.payload as Record<string, unknown>;
+    const labels = ["constructor", "__proto__", "toString", "Free-form report"];
+    const appended = await old.engine.recordGateEvents(runId, [
+      {
+        key: `${String(payload.passId)}:old-labels`,
+        type: "gate.result_recorded",
+        payload: {
+          ...payload,
+          evidence: labels.map((label, i) => ({
+            hash: H(i + 1),
+            kind: "report",
+            label,
+            mediaType: "application/json",
+          })),
+        },
+      },
+    ]);
+    expect(appended.ok).toBe(true);
+
+    const now = await setup({ store, blobs, docs: [reporting], specsFrom: "acme.reporting" });
+    const views = (await now.engine.core.projections(`run:${runId}`)) as Record<string, unknown>;
+    const byGate = gateEvidenceOf(views[GATE_EVIDENCE], runId)?.[String(payload.passId)];
+    expect(byGate?.[String(payload.gate)]).toEqual({
+      constructor: [{ hash: H(1), mediaType: "application/json" }],
+    });
+    expect((await now.view(runId)).current).toMatchObject({ kind: "blocked" });
+    expect((await now.checkLog()).matches).toBe(true);
+  });
+});
 
 describe("a gate stage's declared output (property)", () => {
   it("is published exactly once when one passing gate reports it, else the stage blocks", async () => {

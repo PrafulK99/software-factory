@@ -31,15 +31,29 @@ export type GateEvidenceOfRun = Record<string, Record<string, Record<string, Lab
 
 export const EMPTY_GATE_EVIDENCE: GateEvidenceState = {};
 
+/**
+ * A label a stage can publish under: an artifact name (`common.schema.json#/$defs/Identifier`).
+ * Anything else (a free-form label an older gate wrote, `__proto__`) is no output's report.
+ */
+const OUTPUT_NAME = /^[a-z][a-z0-9_]{0,62}$/;
+
+/** `record[key]` when `record` has `key` as its own property: never an inherited member such as
+ * `constructor`, which labels, gate names and run ids may spell. */
+export function own<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  return record !== undefined && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 function labelled(p: GateResultRecordedPayload): Record<string, LabelledEvidence[]> {
   const byLabel: Record<string, LabelledEvidence[]> = {};
   for (const ref of p.evidence ?? []) {
-    if (ref.kind !== "report" || typeof ref.label !== "string" || ref.label === "") continue;
+    if (ref.kind !== "report" || typeof ref.label !== "string" || !OUTPUT_NAME.test(ref.label))
+      continue;
     const entry = {
       hash: ref.hash,
       ...(ref.mediaType === undefined ? {} : { mediaType: ref.mediaType }),
     };
-    byLabel[ref.label] = [...(byLabel[ref.label] ?? []), entry];
+    // The pattern keeps out `__proto__`, so this assignment always defines an own property.
+    byLabel[ref.label] = [...(own(byLabel, ref.label) ?? []), entry];
   }
   return byLabel;
 }
@@ -56,8 +70,8 @@ export function reduceGateEvidence(state: GateEvidenceState, e: EventEnvelope): 
   if (e.type !== "gate.result_recorded") return state;
   const p = e.payload as GateResultRecordedPayload;
   const byLabel = labelled(p);
-  const byPass = state[p.runId] ?? {};
-  const byGate = byPass[p.passId] ?? {};
+  const byPass = own(state, p.runId) ?? {};
+  const byGate = own(byPass, p.passId) ?? {};
   // A gate's later result in the same pass (its retry after an error) replaces what it reported.
   if (Object.keys(byLabel).length === 0) {
     if (!Object.hasOwn(byGate, p.gate)) return state;
@@ -83,5 +97,5 @@ export const gateEvidenceProjection = {
 
 /** `runId`'s labelled evidence, by pass then gate then label, over the projection's row. */
 export function gateEvidenceOf(state: unknown, runId: string): GateEvidenceOfRun | undefined {
-  return (state as GateEvidenceState | undefined)?.[runId];
+  return own(state as GateEvidenceState | undefined, runId);
 }

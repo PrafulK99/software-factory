@@ -2,6 +2,8 @@ import type { GateStage, StageInstance } from "@agentrail/contracts";
 import { artifactProblem } from "../cel.ts";
 import type { ProducedArtifact } from "../contract.ts";
 import { passGatesOf } from "../fanout.ts";
+import { own } from "../gate-evidence.ts";
+import { NOT_GATE_OUTPUTS } from "../gate-subject.ts";
 import { spawnOutputSensitivity } from "../spawn-inputs.ts";
 import type { GateRecord, PassRecord } from "../state.ts";
 import { ownerOf } from "./access.ts";
@@ -194,24 +196,23 @@ function gateOutputs(
   pass: PassRecord,
   stage: GateStage,
 ): { ok: true; value: ProducedArtifact[] } | { ok: false; error: string; gate: string } {
-  const byGate = m.gateEvidence?.[pass.passId] ?? {};
+  const byGate = own(m.gateEvidence, pass.passId) ?? {};
   // The gate a block names when no report points at one: the first that passed.
   const order = pass.gates ?? stage.gates;
-  const first = order.find((g) => pass.results[g]?.result === "pass") ?? order[0] ?? "gates";
-  const decls = m.config.definition.spec.artifacts ?? {};
+  const passed = (gate: string) => own(pass.results, gate)?.result === "pass";
+  const first = order.find(passed) ?? order[0] ?? "gates";
+  const decls = m.config.definition.spec.artifacts;
   const value: ProducedArtifact[] = [];
   for (const name of stage.outputs ?? []) {
-    const decl = decls[name];
-    if (!decl || decl.type === "git/change")
+    const decl = own(decls, name);
+    if (!decl || NOT_GATE_OUTPUTS.has(decl.type))
       return {
         ok: false,
-        error: `Gate stage ${stage.id} can't publish ${name}: it isn't a declared non-git artifact.`,
+        error: `Gate stage ${stage.id} can't publish ${name}: it isn't a declared artifact a gate can output (not a change, transcript or resume bundle).`,
         gate: first,
       };
     const found = Object.entries(byGate).flatMap(([gate, byLabel]) =>
-      pass.results[gate]?.result === "pass" && Object.hasOwn(byLabel, name)
-        ? (byLabel[name] ?? []).map((e) => ({ gate, ...e }))
-        : [],
+      passed(gate) ? (own(byLabel, name) ?? []).map((e) => ({ gate, ...e })) : [],
     );
     const [only] = found;
     if (only === undefined)

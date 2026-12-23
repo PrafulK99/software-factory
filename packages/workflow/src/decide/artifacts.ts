@@ -11,7 +11,7 @@ import { artifactProblem } from "../cel.ts";
 import type { CompiledWorkflow } from "../compile.ts";
 import type { BlobStore, ProducedArtifact, TriageResult } from "../contract.ts";
 import { loopOutput } from "../loop.ts";
-import { checkTaskList, outputOf, TASKS_TYPE } from "../spawn.ts";
+import { checkTaskList, outputOf, producedBy, TASKS_TYPE } from "../spawn.ts";
 import { spawnOutputSensitivity } from "../spawn-inputs.ts";
 import {
   currentChange,
@@ -218,7 +218,15 @@ export function recordArtifact(
   derivedFrom: string[],
 ) {
   const prev = m.s.artifacts[a.name];
-  if (prev?.hash === a.hash) {
+  // A gate stage has no submission to name it as its output's producer (an agent's
+  // `stage.submitted` does, and also binds a gate stage's input): when its output repeats the
+  // current content, a version of its own still makes it the producer, so `<stage>.<name>`
+  // resolves. The content is unchanged, so it supersedes nothing and strikes out no decision.
+  const rebind =
+    prev?.hash === a.hash &&
+    stageDef(m, stage.id)?.kind === "gate" &&
+    producedBy(m.s, stage.id, a.name)?.hash !== a.hash;
+  if (prev?.hash === a.hash && !rebind) {
     // A reviewer may receive an explanation with the same code. The new submission
     // supersedes the previous review round even when the two head hashes match.
     for (const approval of Object.values(m.s.approvals)) {
@@ -244,7 +252,7 @@ export function recordArtifact(
       schemaVersion: 1,
       producedBy: { runId: m.s.runId, stage },
       derivedFrom,
-      ...(prev ? { supersedes: prev.hash } : {}),
+      ...(prev && !rebind ? { supersedes: prev.hash } : {}),
       sizeBytes: a.sizeBytes ?? 0,
       sensitivity: spawnOutputSensitivity(m.s.inputs, decl?.sensitivity),
       ...(a.mediaType === undefined ? {} : { mediaType: a.mediaType }),
@@ -262,7 +270,7 @@ export function recordArtifact(
       createdAt: m.iso,
     },
   });
-  if (!prev) return;
+  if (!prev || rebind) return;
   // A new version strikes out the decisions made on the old one.
   for (const approval of Object.values(m.s.approvals)) {
     if (approval.status !== "open" && approval.status !== "satisfied") continue;

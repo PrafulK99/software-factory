@@ -361,8 +361,11 @@ export function decideRun(
         break;
       case "gate_events": {
         const pass = m.s?.passes[body.passId];
+        // A pass still running when its run ended (a cancel) records nothing more: nothing reads
+        // its results then, and a late report must not bring back the run's dropped gate evidence.
         if (
           !pass ||
+          TERMINAL.has(m.s.status) ||
           (pass.stage.iteration !== undefined &&
             (pass.outcome ||
               pass.stage.iteration !== m.s.loop?.iteration ||

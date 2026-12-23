@@ -7,6 +7,8 @@
 import type { ArtifactSchema, StageInstance } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import { canonical } from "../src/canonical.ts";
+import { configDigestOf } from "../src/compile.ts";
+import { GATE_EVIDENCE, gateEvidenceOf } from "../src/gate-evidence.ts";
 import { inputlessSubject } from "../src/gate-subject.ts";
 import {
   type FactoryDocument,
@@ -15,7 +17,8 @@ import {
   memoryBlobStore,
   memoryStore,
 } from "../src/index.ts";
-import { owner, type SetupOptions, setup } from "./fixture.ts";
+import { outputOf } from "../src/spawn.ts";
+import { compileWith, owner, requester, type SetupOptions, setup } from "./fixture.ts";
 
 type Shape = {
   /** The mine stage's gates. Default: the hard-mandatory ledger gate. */
@@ -399,6 +402,169 @@ describe("a gate stage over an input", () => {
       .find((m) => m.name === "report");
     expect(manifest?.derivedFrom).toEqual([v.artifacts.change?.hash]);
     expect(v.status).toBe("succeeded");
+    expect((await t.checkLog()).matches).toBe(true);
+  });
+});
+
+/** A workflow over the acme.mine shape whose stages are `stages`. */
+const shaped = (name: string, stages: unknown[]): FactoryDocument => {
+  const base = workflow();
+  const data = base.data as { metadata: { name: string }; spec: { stages: unknown[] } };
+  return {
+    file: `.factory/workflows/${name}.yaml`,
+    data: { ...data, metadata: { ...data.metadata, name }, spec: { ...data.spec, stages } },
+  };
+};
+
+const findingsHash = (t: Awaited<ReturnType<typeof world>>) =>
+  t.blobs.put(canonical(FINDINGS), "application/json");
+
+describe("a gate stage inside a loop", () => {
+  it("publishes its declared output from the loop's body", async () => {
+    const doc = shaped("acme.mine_loop", [
+      {
+        id: "cycle",
+        kind: "loop",
+        max_iterations: 1,
+        until: "true",
+        total_budget: { max_cost_usd: 10, max_duration: "1h" },
+        body: [
+          { id: "mine", kind: "gate", gates: ["mine_ledger"], outputs: ["findings"] },
+          { id: "use", kind: "agent", inputs: ["mine.findings"], outputs: ["notes"] },
+        ],
+      },
+    ]);
+    const t = await setup({
+      docs: [doc],
+      specsFrom: "acme.mine_loop",
+      gateOutputs: (stage) => (stage.id === "cycle.mine" ? { findings: FINDINGS } : undefined),
+    });
+    const runId = await t.submit({ workflow: "acme.mine_loop" });
+    await t.drain();
+    const v = await t.view(runId);
+    expect(v.produced?.["cycle.mine"]?.findings).toBe(await findingsHash(t));
+    expect(v.produced?.["cycle.use"]?.notes).toBeDefined();
+    expect(v.status).toBe("succeeded");
+    expect((await t.checkLog()).matches).toBe(true);
+  });
+});
+
+describe("two gate stages that publish the same content", () => {
+  it("each is its output's producer, so a qualified input names the later one", async () => {
+    const doc = shaped("acme.mine_twice", [
+      { id: "mine", kind: "gate", gates: ["mine_ledger"], outputs: ["findings"] },
+      { id: "again", kind: "gate", gates: ["tally"], outputs: ["findings"] },
+      { id: "use", kind: "agent", inputs: ["again.findings"], outputs: ["notes"] },
+    ]);
+    const t = await setup({
+      docs: [doc],
+      specsFrom: "acme.mine_twice",
+      gateOutputs: (stage) => (stage.id === "use" ? undefined : { findings: FINDINGS }),
+    });
+    const runId = await t.submit({ workflow: "acme.mine_twice" });
+    await t.drain();
+    const v = await t.view(runId);
+    const hash = await findingsHash(t);
+    expect(v.produced?.mine?.findings).toBe(hash);
+    expect(v.produced?.again?.findings).toBe(hash);
+    const manifests = (await t.events(runId))
+      .filter((e) => e.type === "artifact.recorded")
+      .map((e) => (e.payload as { manifest: { name: string; supersedes?: string } }).manifest)
+      .filter((m) => m.name === "findings");
+    // The repeat records a version of its own, superseding nothing: the content is the same.
+    expect(manifests).toHaveLength(2);
+    expect(manifests[1]?.supersedes).toBeUndefined();
+    // `again.findings` names the later stage's version, not the earlier one's.
+    expect(outputOf(v, "again.findings")).toMatchObject({ hash, stage: { id: "again" } });
+    expect(outputOf(v, "mine.findings")?.hash).toBe(hash);
+    expect(v.status).toBe("succeeded");
+    expect((await t.checkLog()).matches).toBe(true);
+  });
+
+  it("records no second version when the same stage repeats its own content", async () => {
+    const t = await world(
+      { gates: ["mine_ledger", "style"] },
+      {
+        gatesByStage: { mine: [{ outcome: "failed", gate: "style" }] },
+      },
+    );
+    const runId = await t.submit({ workflow: "acme.mine" });
+    await t.drain();
+    expect((await t.view(runId)).current).toMatchObject({ kind: "blocked" });
+    const waived = await t.act(
+      runId,
+      {
+        kind: "waive_gate",
+        gate: "style",
+        artifactHash: inputlessSubject(runId, mine()).hash,
+        reason: "The ledger mine changes no files; the limit is moot.",
+      },
+      owner,
+    );
+    expect(waived.ok).toBe(true);
+    await t.drain();
+    const recorded = (await t.events(runId)).filter(
+      (e) =>
+        e.type === "artifact.recorded" &&
+        (e.payload as { manifest: { name: string } }).manifest.name === "findings",
+    );
+    expect(recorded).toHaveLength(1);
+  });
+});
+
+describe("a gate stage can't output a harness's bookkeeping", () => {
+  for (const type of ["harness/transcript", "harness/resume"]) {
+    it(`blocks when a config compiled before declares its output as ${type}`, async () => {
+      const factory = await compileWith([workflow()]);
+      const compiled = factory.get("acme.mine");
+      const findings = compiled?.definition.spec.artifacts?.findings;
+      if (!findings) throw Error("no findings declaration");
+      findings.type = type;
+      // A config compiled before the check: valid, digest and all, but never refused.
+      const { configDigest: _stale, ...config } = compiled as NonNullable<typeof compiled>;
+      (compiled as NonNullable<typeof compiled>).configDigest = configDigestOf(config);
+      const t = await world({}, { factory });
+      const runId = await t.submit({ workflow: "acme.mine" });
+      await t.drain();
+      const v = await t.view(runId);
+      expect(v.current).toMatchObject({ kind: "blocked", reason: "gate_error" });
+      expect(v.artifacts.findings).toBeUndefined();
+      const details = (await t.events(runId)).map((e) => JSON.stringify(e.payload));
+      expect(details.some((d) => d.includes("isn't a declared artifact a gate can output"))).toBe(
+        true,
+      );
+    });
+  }
+});
+
+describe("a gate result that arrives after its run ended", () => {
+  it("is not recorded, and brings back none of the run's gate evidence", async () => {
+    // Nothing reports the output: the run blocks at its gate stage, its pass still known.
+    const t = await world({}, { gateOutputs: () => undefined });
+    const runId = await t.submit({ workflow: "acme.mine" });
+    await t.drain();
+    expect((await t.view(runId)).current).toMatchObject({ kind: "blocked" });
+    const late = (await t.events(runId)).find((e) => e.type === "gate.result_recorded");
+    if (!late) throw Error("no gate result");
+    expect((await t.act(runId, { kind: "cancel" }, requester)).ok).toBe(true);
+    const before = (await t.events(runId)).length;
+
+    const payload = late.payload as Record<string, unknown>;
+    const recorded = await t.engine.recordGateEvents(runId, [
+      {
+        key: `${String(payload.passId)}:late`,
+        type: "gate.result_recorded",
+        payload: {
+          ...payload,
+          evidence: [{ hash: await findingsHash(t), kind: "report", label: "findings" }],
+        },
+      },
+    ]);
+    expect(recorded.ok).toBe(true);
+    expect((await t.events(runId)).length).toBe(before);
+    const views = (await t.engine.core.projections(`run:${runId}`)) as Record<string, unknown>;
+    expect(gateEvidenceOf(views[GATE_EVIDENCE], runId)).toBeUndefined();
+    expect((await t.view(runId)).status).toBe("canceled");
     expect((await t.checkLog()).matches).toBe(true);
   });
 });

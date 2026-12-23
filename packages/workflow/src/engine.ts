@@ -450,10 +450,11 @@ export function workflowEngine(options: WorkflowEngineOptions) {
     const passId = v.lastPassId;
     const pass = passId === undefined ? undefined : v.passes[passId];
     if (passId === undefined || !pass) return;
-    // Only a pass of a gate stage that publishes outputs reads them: other runs pay nothing.
-    const stage = configs
-      .get(v.configDigest)
-      ?.definition.spec.stages.find((s) => s.id === pass.stage.id);
+    // Only a pass of a gate stage that publishes outputs reads them: other runs pay nothing. A
+    // loop's body stages count too (`cycle.mine`).
+    const stage = executionStages(configs.get(v.configDigest)?.definition.spec.stages ?? []).find(
+      (s) => s.id === pass.stage.id,
+    );
     if (stage?.kind !== "gate" || !stage.outputs?.length) return;
     const views = (await core.projections(runStream(v.runId))) as Record<string, unknown>;
     const byGate = gateEvidenceOf(views[GATE_EVIDENCE], v.runId)?.[passId];

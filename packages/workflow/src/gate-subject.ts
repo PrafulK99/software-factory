@@ -12,6 +12,17 @@ import type { ProducedArtifact } from "./contract.ts";
 /** The stand-in's artifact type: never a run artifact, never stored as a blob. */
 export const NO_INPUT_TYPE = "factory/no-input";
 
+/**
+ * Artifact types a gate stage can't output: a change, which only an agent writes, and a harness's
+ * transcript or resume bundle, which are an agent attempt's own bookkeeping, not run artifacts.
+ * Compile refuses them; the decider refuses them again for a config compiled before.
+ */
+export const NOT_GATE_OUTPUTS: ReadonlySet<string> = new Set([
+  "git/change",
+  "harness/transcript",
+  "harness/resume",
+]);
+
 export function inputlessSubject(runId: string, stage: StageInstance): ProducedArtifact {
   const instance = {
     id: stage.id,
