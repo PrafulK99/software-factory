@@ -361,14 +361,18 @@ export function decideRun(
         break;
       case "gate_events": {
         const pass = m.s?.passes[body.passId];
-        // A pass still running when its run ended (a cancel) records nothing more: nothing reads
-        // its results then, and a late report must not bring back the run's dropped gate evidence.
+        // Once its `gate.pass_completed` is recorded, a pass's results are final: the decider
+        // settles it from them, the approval checks (`passCleared`, `advisoryClean`) read them,
+        // and a gate stage publishes its outputs from its gates' reports. Every runner records
+        // all of a pass's results before its completion, so whatever arrives after it is stale,
+        // and is ignored. So is anything for a run that ended (a cancel): it must not bring back
+        // the run's dropped gate evidence. A loop pass counts only in its own iteration.
         if (
           !pass ||
           TERMINAL.has(m.s.status) ||
+          pass.outcome !== undefined ||
           (pass.stage.iteration !== undefined &&
-            (pass.outcome ||
-              pass.stage.iteration !== m.s.loop?.iteration ||
+            (pass.stage.iteration !== m.s.loop?.iteration ||
               !pass.stage.id.startsWith(m.s.loop.stage.id + ".")))
         )
           break;

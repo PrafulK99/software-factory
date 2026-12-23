@@ -568,3 +568,108 @@ describe("a gate result that arrives after its run ended", () => {
     expect((await t.checkLog()).matches).toBe(true);
   });
 });
+
+describe("a gate stage over a restricted change", () => {
+  const evaluate = (outputs: boolean): FactoryDocument => ({
+    file: ".factory/workflows/acme.secret.yaml",
+    data: {
+      apiVersion: "factory/v1beta1",
+      kind: "WorkflowTemplate",
+      metadata: { name: "acme.secret", version: 1 },
+      spec: {
+        artifacts: {
+          change: { type: "git/change", sensitivity: "restricted" },
+          report: { type: "meta/eval_report" },
+        },
+        stages: [
+          { id: "make", kind: "agent", permissions: "workspace_write", outputs: ["change"] },
+          {
+            id: "evaluate",
+            kind: "gate",
+            input: "change",
+            gates: ["replay"],
+            ...(outputs ? { outputs: ["report"] } : {}),
+          },
+        ],
+        gates: { replay: { kind: "builtin.replay_eval", enforcement: "hard_mandatory" } },
+      },
+    },
+  });
+  const run = async (outputs: boolean, restrictedArtifacts: boolean) => {
+    const t = await setup({
+      docs: [evaluate(outputs)],
+      specsFrom: "acme.secret",
+      engine: { restrictedArtifacts },
+      gateOutputs: (s) => (s.id === "evaluate" ? { report: { improved: true } } : undefined),
+    });
+    const runId = await t.submit({ workflow: "acme.secret" });
+    await t.drain();
+    return { t, runId, v: await t.view(runId) };
+  };
+
+  for (const restrictedArtifacts of [true, false])
+    it(`blocks before publishing outputs (restrictedArtifacts: ${restrictedArtifacts})`, async () => {
+      const { t, runId, v } = await run(true, restrictedArtifacts);
+      expect(Object.values(v.passes).find((p) => p.stage.id === "evaluate")).toBeDefined();
+      expect(v.current).toMatchObject({
+        kind: "blocked",
+        reason: "gate_error",
+        stage: { id: "evaluate" },
+      });
+      expect(v.artifacts.report).toBeUndefined();
+      const events = await t.events(runId);
+      expect(
+        events.some(
+          (e) =>
+            e.type === "stage.completed" &&
+            (e.payload as { stage: StageInstance }).stage.id === "evaluate",
+        ),
+      ).toBe(false);
+      const details = events.map((e) => JSON.stringify(e.payload));
+      expect(details.some((d) => d.includes("the version it checked is restricted"))).toBe(true);
+      expect((await t.checkLog()).matches).toBe(true);
+    });
+
+  it("completes as before when the stage declares no outputs", async () => {
+    const { v } = await run(false, true);
+    expect(v.current).not.toMatchObject({ kind: "blocked", reason: "gate_error" });
+    expect(Object.values(v.passes).find((p) => p.stage.id === "evaluate")?.outcome).toBeDefined();
+  });
+});
+
+describe("a gate result that arrives after its pass completed", () => {
+  it("is ignored while the run is still active, so the stage doesn't publish it", async () => {
+    // Nothing reports the output: the pass completes and the stage blocks, the run still active.
+    const t = await world({}, { gateOutputs: () => undefined });
+    const runId = await t.submit({ workflow: "acme.mine" });
+    await t.drain();
+    const v = await t.view(runId);
+    expect(v.current).toMatchObject({ kind: "blocked", reason: "gate_error" });
+    const pass = Object.values(v.passes).find((p) => p.stage.id === "mine");
+    expect(pass?.outcome).toBe("satisfied");
+    const late = (await t.events(runId)).find((e) => e.type === "gate.result_recorded");
+    if (!late || !pass) throw Error("no completed pass");
+    const before = (await t.events(runId)).length;
+
+    const payload = late.payload as Record<string, unknown>;
+    const recorded = await t.engine.recordGateEvents(runId, [
+      {
+        key: `${pass.passId}:after-completion`,
+        type: "gate.result_recorded",
+        payload: {
+          ...payload,
+          result: "fail",
+          fingerprint: "late",
+          evidence: [{ hash: await findingsHash(t), kind: "report", label: "findings" }],
+        },
+      },
+    ]);
+    expect(recorded.ok).toBe(true);
+    expect((await t.events(runId)).length).toBe(before);
+    const after = await t.view(runId);
+    expect(after.passes[pass.passId]?.results).toEqual(pass.results);
+    const views = (await t.engine.core.projections(`run:${runId}`)) as Record<string, unknown>;
+    expect(gateEvidenceOf(views[GATE_EVIDENCE], runId)?.[pass.passId] ?? {}).toEqual({});
+    expect((await t.checkLog()).matches).toBe(true);
+  });
+});

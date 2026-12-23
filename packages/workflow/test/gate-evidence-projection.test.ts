@@ -8,6 +8,7 @@ import type { EventEnvelope } from "@agentrail/contracts";
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { canonical } from "../src/canonical.ts";
 import {
   EMPTY_GATE_EVIDENCE,
   GATE_EVIDENCE,
@@ -221,44 +222,42 @@ describe("gateEvidence over an old log with labels that spell object members", (
   it("folds them without throwing, keeps the identifier ones, and replays with no drift", async () => {
     const store = memoryStore();
     const blobs = memoryBlobStore();
-    // The run blocks at its gate stage, which nothing reported to: its pass stays readable.
+    // An older engine recorded these labels inside the pass, before its completion. Two gates
+    // report `findings`, so the stage blocks and the run (and its evidence) stays readable.
+    const reports: Record<string, unknown> = { findings: { n: 1 } };
+    for (const label of ["constructor", "__proto__", "toString", "Free-form report"])
+      Object.defineProperty(reports, label, { value: { label }, enumerable: true });
     const old = await setup({
       store: beforeTheGateEvidence(store),
       blobs,
       docs: [reporting],
       specsFrom: "acme.reporting",
-      gateOutputs: () => ({ findings: {} }),
-      gatesByStage: { mine: [{ outcome: "satisfied", reportedBy: [] }] },
+      gateOutputs: () => reports,
+      gatesByStage: { mine: [{ outcome: "satisfied", reportedBy: ["a", "b"] }] },
     });
     const runId = await old.submit({ workflow: "acme.reporting" });
     await old.drain();
-    const recorded = (await old.events(runId)).find((e) => e.type === "gate.result_recorded");
-    if (!recorded) throw Error("no gate result");
-    const payload = recorded.payload as Record<string, unknown>;
-    const labels = ["constructor", "__proto__", "toString", "Free-form report"];
-    const appended = await old.engine.recordGateEvents(runId, [
-      {
-        key: `${String(payload.passId)}:old-labels`,
-        type: "gate.result_recorded",
-        payload: {
-          ...payload,
-          evidence: labels.map((label, i) => ({
-            hash: H(i + 1),
-            kind: "report",
-            label,
-            mediaType: "application/json",
-          })),
-        },
-      },
-    ]);
-    expect(appended.ok).toBe(true);
+    const labels = (await old.events(runId))
+      .filter((e) => e.type === "gate.result_recorded")
+      .flatMap((e) => (e.payload as { evidence: { label?: string }[] }).evidence)
+      .map((r) => r.label);
+    expect(labels).toContain("__proto__");
+    expect(labels).toContain("constructor");
 
     const now = await setup({ store, blobs, docs: [reporting], specsFrom: "acme.reporting" });
     const views = (await now.engine.core.projections(`run:${runId}`)) as Record<string, unknown>;
-    const byGate = gateEvidenceOf(views[GATE_EVIDENCE], runId)?.[String(payload.passId)];
-    expect(byGate?.[String(payload.gate)]).toEqual({
-      constructor: [{ hash: H(1), mediaType: "application/json" }],
+    const [byGate] = Object.values(gateEvidenceOf(views[GATE_EVIDENCE], runId) ?? {});
+    const json = async (value: unknown) => [
+      {
+        hash: await blobs.put(canonical(value), "application/json"),
+        mediaType: "application/json",
+      },
+    ];
+    expect(byGate?.a).toEqual({
+      findings: await json({ n: 1 }),
+      constructor: await json({ label: "constructor" }),
     });
+    expect(Object.getPrototypeOf(byGate?.a)).toBe(Object.prototype);
     expect((await now.view(runId)).current).toMatchObject({ kind: "blocked" });
     expect((await now.checkLog()).matches).toBe(true);
   });

@@ -201,6 +201,14 @@ function gateOutputs(
   const order = pass.gates ?? stage.gates;
   const passed = (gate: string) => own(pass.results, gate)?.result === "pass";
   const first = order.find(passed) ?? order[0] ?? "gates";
+  // What a pass over restricted content reports may carry it, and only an agent stage can
+  // produce restricted outputs: the stage publishes nothing from it.
+  if (checksRestricted(m, pass.artifactHash))
+    return {
+      ok: false,
+      error: `Gate stage ${stage.id} passed, but the version it checked is restricted, and only agent stages can produce outputs from restricted content.`,
+      gate: first,
+    };
   const decls = m.config.definition.spec.artifacts;
   const value: ProducedArtifact[] = [];
   for (const name of stage.outputs ?? []) {
@@ -251,6 +259,19 @@ function gateOutputs(
     });
   }
   return { ok: true, value };
+}
+
+/**
+ * Whether `hash` is a restricted version of the run: recorded restricted, or held as a restricted
+ * handle (`restrictedArtifacts`), hydrated into `versions` or not.
+ */
+function checksRestricted(m: DecisionContext, hash: string): boolean {
+  if (m.s.versions.some((v) => v.hash === hash && v.sensitivity === "restricted")) return true;
+  const held = [
+    ...(m.s.restrictedLinks ?? []).map((l) => l.handle),
+    ...(m.s.restrictedOutputs ?? []).map((o) => o.handle),
+  ];
+  return held.some((h) => h.blob.sha256 === hash);
 }
 
 function passSatisfied(m: DecisionContext, pass: PassRecord) {
