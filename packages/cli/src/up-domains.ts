@@ -16,6 +16,10 @@
  * | an effector's (devops, sre, pm, design) | startup is refused, naming the pack, workflow, stage and port, as before #384: compile refused the unknown effector |
  * | a gate's (any pack) | a startup warning with the same detail, and the workflow starts, as before #384. When a run reaches the gate it errors, with the gate's enforcement: see `gateConsequence` |
  *
+ * An effect stage's preconditions (devops' `base_unchanged_since_plan`) are never evaluated by
+ * the engine, so each domain one is warned about whether or not its port is supplied: the
+ * effect runs without that check.
+ *
  * A port with a required member missing or null, nested ones included, or of the wrong type
  * (a method that isn't a function), counts as missing, and says which, by path. Every
  * complete port is registered, and its effector joins the compile catalog, even when no
@@ -226,6 +230,11 @@ export type DomainUse = {
   enforcement?: string;
   /** A gate of a gate stage that publishes outputs: they come only from passing gates. */
   outputs?: boolean;
+  /**
+   * An effect stage's precondition. The engine never evaluates these (`startEffect` doesn't read
+   * them, and `passGatesOf` gives an effect stage no gates), with or without the port.
+   */
+  precondition?: boolean;
 };
 
 type Loose = Record<string, unknown>;
@@ -247,7 +256,7 @@ export function domainUses(factory: CompiledFactory): DomainUse[] {
     const visit = (stage: Loose, id: string, branch = false) => {
       const integrate = stage.integrate as Loose | undefined;
       // A fanout's own gates run in each branch; its `integrate` gates run once, on the merge.
-      const gates = (refs: unknown, fanout: boolean, outputs = false) => {
+      const gates = (refs: unknown, fanout: boolean, outputs = false, precondition = false) => {
         for (const ref of names(refs)) {
           const gate = w.gates[ref] as { kind?: string; enforcement?: string } | undefined;
           const port = gate?.kind === undefined ? undefined : DOMAIN_GATE_PORTS[gate.kind];
@@ -259,13 +268,14 @@ export function domainUses(factory: CompiledFactory): DomainUse[] {
               fanout,
               enforcement: gate?.enforcement ?? "hard_mandatory",
               outputs,
+              ...(precondition && { precondition }),
             });
         }
       };
       const publishes = stage.kind === "gate" && names(stage.outputs).length > 0;
       gates(stage.gates, branch || stage.kind === "fanout", publishes);
       gates(integrate?.gates, branch);
-      gates(stage.preconditions, branch);
+      gates(stage.preconditions, branch, false, stage.kind === "effect");
       if (stage.kind === "effect" && typeof stage.effector === "string") {
         const port = DOMAIN_EFFECTOR_PORTS[stage.effector];
         if (port) add({ port, stage: id, what: `effector ${stage.effector}`, fanout: branch });
@@ -377,11 +387,23 @@ export async function planDomains(input: {
   for (const use of uses) {
     used.add(use.port);
     const problem = portProblem(ports, use.port);
-    if (problem === undefined) continue;
-    const line =
+    const where =
       `pack ${use.pack}${installed.has(use.pack) ? "" : " (not in .factory/factory.lock)"}: ` +
-      `workflow ${use.workflow}, stage ${use.stage}: ${use.what} needs AgentsRuntime.domains.${use.port}` +
-      (problem ? ` (${problem})` : "");
+      `workflow ${use.workflow}, stage ${use.stage}: ${use.what}`;
+    // An effect stage's precondition is never evaluated, so the port changes nothing: say so
+    // either way, and don't promise that supplying it helps.
+    if (use.precondition) {
+      warnings.push(
+        `${where} is an effect stage precondition, which the engine doesn't evaluate${
+          problem === undefined
+            ? ""
+            : ` (it would need AgentsRuntime.domains.${use.port}${problem ? `, ${problem}` : ""})`
+        }, with or without the port, so the effect runs without that check`,
+      );
+      continue;
+    }
+    if (problem === undefined) continue;
+    const line = `${where} needs AgentsRuntime.domains.${use.port}${problem ? ` (${problem})` : ""}`;
     // A missing effector refuses startup (before #384 compile refused it); a missing gate
     // evaluator only warns (before #384 the workflow started and the gate errored in the run).
     if (use.enforcement === undefined) refusals.push(line);

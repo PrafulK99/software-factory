@@ -500,12 +500,69 @@ describe("a domain gate without its port", () => {
   }, 120_000);
 });
 
+/** devops' apply stage precondition, with the port supplied: the engine never evaluates it. */
+const PRECONDITION = (workflow: string, port = "") =>
+  `pack devops: workflow ${workflow}, stage apply: gate base_unchanged_since_plan (builtin.devops_base_unchanged) is an effect stage precondition, which the engine doesn't evaluate${port}, with or without the port, so the effect runs without that check`;
+
+describe("an effect stage precondition", () => {
+  it("is marked, and warned about as unevaluated with or without its port", async () => {
+    await withInstalled(async (factory) => {
+      const devops = only(factory, ["devops.plan-apply"]);
+      const workflow = ref(factory, "devops.plan-apply");
+      const preconditions = domainUses(devops).filter((u) => u.precondition);
+      expect(preconditions.map((u) => [u.stage, u.what])).toEqual([
+        ["apply", "gate base_unchanged_since_plan (builtin.devops_base_unchanged)"],
+      ]);
+      // The stage's own gates aren't preconditions.
+      expect(domainUses(devops).find((u) => u.what.startsWith("gate opa"))?.precondition).toBe(
+        undefined,
+      );
+
+      const without = await planDomains({ factory: devops, installed: allInstalled });
+      const line = PRECONDITION(
+        workflow,
+        " (it would need AgentsRuntime.domains.devops.savedPlan)",
+      );
+      expect(without.warnings).toContain(line);
+      expect(without.warnings.filter((w) => w.includes("base_unchanged"))).toEqual([line]);
+      expect(
+        without.warnings.some(
+          (w) => w.includes("base_unchanged") && w.includes("until it is supplied"),
+        ),
+      ).toBe(false);
+      // The effector still refuses; the precondition never does.
+      expect(without.refusal).toContain("effector terraform.apply");
+      expect(without.refusal).not.toContain("base_unchanged");
+
+      const incomplete = await planDomains({
+        factory: devops,
+        ports: { devops: { ...devopsPorts().devops, savedPlan: {} as never } },
+        installed: allInstalled,
+      });
+      expect(incomplete.warnings).toContain(
+        PRECONDITION(
+          workflow,
+          " (it would need AgentsRuntime.domains.devops.savedPlan, not a function)",
+        ),
+      );
+
+      const supplied = await planDomains({
+        factory: devops,
+        ports: devopsPorts(),
+        installed: allInstalled,
+      });
+      expect(supplied.refusal).toBeUndefined();
+      expect(supplied.warnings).toEqual([PRECONDITION(workflow)]);
+    });
+  }, 30_000);
+});
+
 describe("with every port supplied", () => {
-  it("registers each used gate kind and effector once, with no warnings", async () => {
+  it("registers each used gate kind and effector once, warning only about the precondition", async () => {
     await withInstalled(async (factory) => {
       const plan = await planDomains({ factory, ports: allPorts(), installed: allInstalled });
       expect(plan.refusal).toBeUndefined();
-      expect(plan.warnings).toEqual([]);
+      expect(plan.warnings).toEqual([PRECONDITION(ref(factory, "devops.plan-apply"))]);
       expect(plan.effectors.map((e) => e.name).sort()).toEqual(
         Object.keys(DOMAIN_EFFECTOR_PORTS).sort(),
       );

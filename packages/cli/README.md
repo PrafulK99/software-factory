@@ -499,7 +499,12 @@ incomplete: a required member, nested ones included, is missing, null or not a f
 |---|---|
 | `hard_mandatory` | Blocks with `gate_error`. In a fanout branch (perf's `search.generate`), every branch is disqualified and the run blocks with `policy_denied`. |
 | `soft_mandatory` | The same, but a person can waive the `gate_error`. |
-| `advisory`, `shadow` | The error is recorded and the run goes on without the check. On a gate stage that publishes outputs (meta's `mine`), the outputs come only from passing gates, so the run blocks with `gate_error`. |
+| `advisory`, `shadow` | The error is recorded and the run goes on without the check. On a gate stage that publishes outputs (meta's `mine`), the outputs come only from passing gates, so the run blocks with `gate_error` only if no other passing gate reports them. |
+
+An effect stage's `preconditions` (devops' `base_unchanged_since_plan` on `apply`) are never
+evaluated: the engine runs no gate pass before an effect. With or without the port, the effect
+runs without that check, so `factory up` warns about each domain precondition in both cases
+and never tells you that supplying the port fixes it.
 
 Every complete port is registered, and its effector joins the compile catalog, even when no
 current workflow uses it. A run pins its workflow's version, so after a restart it may still
