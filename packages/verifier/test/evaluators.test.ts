@@ -1,3 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExecResult } from "@agentrail/gates";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -219,6 +223,61 @@ describe("fail-to-pass gate", () => {
     const outcome = await createFailToPassEvaluator().evaluate(gateContext(spec, { workspace }));
     expect(outcome.result).toBe("inconclusive");
     expect(workspace.exec).not.toHaveBeenCalled();
+  });
+  it("finds JS test runners from the package directory up to the checkout root, nearest first", async () => {
+    const workspace = fakeWorkspace();
+    workspace.exec.mockResolvedValueOnce(exit(127));
+    const path = "packages/a/src/add.test.js";
+    const outcome = await createFailToPassEvaluator().evaluate(
+      gateContext(spec, {
+        workspace,
+        change: {
+          ...fakeChange,
+          files: [{ path, status: "added", added: 1, removed: 0, binary: false }],
+        },
+        reader: reader({
+          [path]: "test",
+          "packages/a/package.json": '{"scripts":{"test":"vitest run"}}',
+        }),
+      }),
+    );
+    const command = workspace.exec.mock.calls[0]?.[1];
+    if (!command?.cwd || !outcome.reproduce) throw Error("the gate ran no test command");
+    expect(command.cwd).toBe("packages/a");
+
+    // Run the gate's launcher and its reproduce command in a real workspace layout, with a
+    // stand-in runner that prints where it was found.
+    const outer = realpathSync(mkdtempSync(join(tmpdir(), "sf-hoisted-")));
+    const root = join(outer, "checkout");
+    const runner = (dir: string, name: string) => {
+      mkdirSync(join(dir, "node_modules/.bin"), { recursive: true });
+      writeFileSync(join(dir, "node_modules/.bin/vitest"), `#!/bin/sh\necho ${name}\n`, {
+        mode: 0o755,
+      });
+    };
+    const env = { PATH: "/usr/bin:/bin" };
+    const launch = () => {
+      const [shell = "", ...args] = command.argv;
+      return spawnSync(shell, args, { cwd: join(root, command.cwd ?? "."), env, encoding: "utf8" });
+    };
+    const reproduce = () =>
+      spawnSync("/bin/sh", ["-c", outcome.reproduce ?? ""], { cwd: root, env, encoding: "utf8" });
+    try {
+      mkdirSync(join(root, "packages/a"), { recursive: true });
+      // A runner above the checkout root is never used.
+      runner(outer, "outside");
+      expect(launch().stdout).not.toContain("outside");
+      // Hoisted to the repository root, as npm and Bun workspaces install it.
+      runner(root, "root");
+      expect(launch().stdout).toBe("root\n");
+      expect(reproduce().stdout).toBe("root\n");
+      // The package's own runner wins over the hoisted one, as with `npm run`.
+      runner(join(root, "packages/a"), "package");
+      expect(launch().stdout).toBe("package\n");
+      expect(reproduce().stdout).toBe("package\n");
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
   });
 });
 

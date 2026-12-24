@@ -91,7 +91,7 @@ async function runTests(
   const launcher = [
     "/bin/sh",
     "-c",
-    'export PATH="$PWD/node_modules/.bin:$PATH"; exec "$@"',
+    `export PATH="${binPath(group.cwd)}:$PATH"; exec "$@"`,
     "verifier",
   ];
   const argv = [...launcher, ...testCommand(group, report, reporter)];
@@ -153,6 +153,18 @@ async function runTests(
     } as const;
   }
   return { tests, buildFailures, code: result.code, reproduce };
+}
+
+// npm and Bun workspaces install tools such as vitest in the repository root's node_modules, so
+// search node_modules/.bin from the test directory up to the checkout root, nearest first, as
+// `npm run` does. `cwd` is relative to the checkout root, so this never leaves the checkout.
+function binPath(cwd: string) {
+  const parts = posix.normalize(cwd).split("/");
+  const depth = parts.includes("..") ? 0 : parts.filter((part) => part && part !== ".").length;
+  return Array.from(
+    { length: depth + 1 },
+    (_, up) => `$PWD${"/..".repeat(up)}/node_modules/.bin`,
+  ).join(":");
 }
 
 function reportPath(path: string, cwd: string) {
