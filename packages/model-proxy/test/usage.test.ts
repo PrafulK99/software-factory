@@ -318,19 +318,23 @@ describe("SseUsageTracker SSE framing", () => {
     expect(t.usage).toEqual(OPENAI_EXPECTED);
   });
 
-  it("drops an event that grows past the size cap and resumes at the next event", () => {
+  it("reads a valid usage event larger than 1 MiB", () => {
     const t = new SseUsageTracker("openai");
-    const filler = `data: ${"x".repeat(1024)}\n`;
-    for (let i = 0; i < 1100; i++) t.push(enc.encode(filler));
-    t.push(enc.encode(`data: ${JSON.stringify(OPENAI_USAGE)}\n\n`));
-    expect(t.usage).toEqual(ZERO);
-    t.push(enc.encode("\n"));
-    t.push(enc.encode(`data: ${JSON.stringify(OPENAI_USAGE)}\n\n`));
+    const big = { text: "x".repeat(1_100_000), usage: { prompt_tokens: 11, completion_tokens: 5 } };
+    feed(t, `data: ${JSON.stringify(big)}\n\n`, 65_536);
     expect(t.usage).toEqual(OPENAI_EXPECTED);
+    expect(t.final).toBe(true);
+  });
 
-    const longLine = new SseUsageTracker("openai");
-    longLine.push(enc.encode(`data: ${"y".repeat(1_100_000)}`));
-    longLine.push(enc.encode(`\n\ndata: ${JSON.stringify(OPENAI_USAGE)}\n\n`));
-    expect(longLine.usage).toEqual(OPENAI_EXPECTED);
+  it("replaces an earlier snapshot with a later multiline usage event larger than 1 MiB", () => {
+    const t = new SseUsageTracker("openai");
+    feed(t, `data: ${JSON.stringify({ usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\n`);
+    feed(
+      t,
+      `data: {"text": "${"y".repeat(1_100_000)}",\ndata: "usage": {"prompt_tokens": 11, "completion_tokens": 5}}\n\n`,
+      65_536,
+    );
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+    expect(t.final).toBe(true);
   });
 });

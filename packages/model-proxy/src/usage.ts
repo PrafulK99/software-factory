@@ -107,8 +107,6 @@ export function mergeUsage(a: Usage, b: Usage): Usage {
   };
 }
 
-const MAX_SSE_EVENT_CHARS = 1_048_576;
-
 /** Watches SSE bytes as they pass and keeps the running usage. It never changes the bytes. */
 export class SseUsageTracker {
   usage: Usage = ZERO_USAGE;
@@ -129,8 +127,6 @@ export class SseUsageTracker {
   #afterCr = false;
   #dataLines: string[] = [];
   #lineHasContent = false;
-  #dataLength = 0;
-  #oversized = false;
   #ended = false;
 
   constructor(provider: Provider) {
@@ -148,7 +144,7 @@ export class SseUsageTracker {
     this.#scan(this.#decoder.decode());
     if (!this.#afterCr && this.#lineHasContent) this.#endLine();
     this.#afterCr = false;
-    if (!this.#oversized) this.#dispatchEvent();
+    this.#dispatchEvent();
   }
 
   #scan(text: string): void {
@@ -163,9 +159,7 @@ export class SseUsageTracker {
         this.#afterCr = ch === "\r";
       } else {
         this.#lineHasContent = true;
-        if (this.#oversized) continue;
         this.#line += ch;
-        if (this.#line.length + this.#dataLength > MAX_SSE_EVENT_CHARS) this.#discardEvent();
       }
     }
   }
@@ -176,21 +170,15 @@ export class SseUsageTracker {
     this.#line = "";
     this.#lineHasContent = false;
     if (!hadContent) {
-      if (this.#oversized) this.#oversized = false;
-      else this.#dispatchEvent();
+      this.#dispatchEvent();
       return;
     }
-    if (this.#oversized || line.startsWith(":")) return;
+    if (line.startsWith(":")) return;
     const colon = line.indexOf(":");
     const field = colon === -1 ? line : line.slice(0, colon);
     if (field !== "data") return;
     let value = colon === -1 ? "" : line.slice(colon + 1);
     if (value.startsWith(" ")) value = value.slice(1);
-    this.#dataLength += value.length + 1;
-    if (this.#dataLength > MAX_SSE_EVENT_CHARS) {
-      this.#discardEvent();
-      return;
-    }
     this.#dataLines.push(value);
     this.#readData(value);
   }
@@ -198,15 +186,7 @@ export class SseUsageTracker {
   #dispatchEvent(): void {
     const lines = this.#dataLines;
     this.#dataLines = [];
-    this.#dataLength = 0;
     if (lines.length > 1) this.#readData(lines.join("\n"));
-  }
-
-  #discardEvent(): void {
-    this.#oversized = true;
-    this.#line = "";
-    this.#dataLines = [];
-    this.#dataLength = 0;
   }
 
   #readData(data: string): void {

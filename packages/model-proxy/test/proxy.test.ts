@@ -475,6 +475,25 @@ describe("streaming", () => {
     expect(records.at(-1)?.usage).toEqual({ inputTokens: 20, outputTokens: 4, cacheTokens: 0 });
     expect(registry.summary("run-1")?.tokens).toBe(24);
   });
+
+  it("cuts the stream when trailing usage flushed at the end passes the budget", async () => {
+    const body = 'data: {"usage":\ndata: {"prompt_tokens": 20,\ndata: "completion_tokens": 400}}';
+    upstream.respond((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(body);
+    });
+    const token = await registry.issue(grant({ budget: { maxTokens: 300 } }));
+    const res = await fetch(`${proxy.url}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: "gpt-test", stream: true, max_completion_tokens: 50 }),
+    });
+    const text = await res.text();
+    expect(text.startsWith(body)).toBe(true);
+    expect(text.slice(body.length)).toContain("budget_exceeded");
+    expect(records.at(-1)?.outcome).toBe("cut_budget");
+    expect(records.at(-1)?.usage).toEqual({ inputTokens: 20, outputTokens: 400, cacheTokens: 0 });
+  });
 });
 
 describe("usage log and budget", () => {
