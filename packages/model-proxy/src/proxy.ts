@@ -735,6 +735,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
         try {
           const { done, value } = await reader.read();
           if (done) {
+            tracker.end();
             finish(res.status, "ok", true, tracker.usage, tracker.final);
             controller.close();
             return;
@@ -761,16 +762,19 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
             })}\n\n`;
             controller.enqueue(new TextEncoder().encode(msg));
             abort.abort();
+            tracker.end();
             finish(res.status, "cut_budget", true, tracker.usage, tracker.final);
             controller.close();
           }
         } catch (err) {
+          tracker.end();
           finish(res.status, "upstream_error", true, tracker.usage, tracker.final);
           controller.error(err);
         }
       },
       cancel() {
         abort.abort();
+        tracker.end();
         finish(res.status, "client_closed", true, tracker.usage, tracker.final);
       },
     });

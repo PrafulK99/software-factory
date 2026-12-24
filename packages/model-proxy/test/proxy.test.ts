@@ -458,6 +458,23 @@ describe("streaming", () => {
     expect(upstream.closedEarly).toBe(1);
     expect(records.at(-1)?.outcome).toBe("client_closed");
   });
+
+  it("settles usage from a CR-only multiline stream that ends without a blank line", async () => {
+    const body = 'data: {"usage":\rdata: {"prompt_tokens": 20,\rdata: "completion_tokens": 4}}';
+    upstream.respond((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(body);
+    });
+    const token = await registry.issue(grant());
+    const res = await fetch(`${proxy.url}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: "gpt-test", stream: true, max_completion_tokens: 50 }),
+    });
+    expect(await res.text()).toBe(body);
+    expect(records.at(-1)?.usage).toEqual({ inputTokens: 20, outputTokens: 4, cacheTokens: 0 });
+    expect(registry.summary("run-1")?.tokens).toBe(24);
+  });
 });
 
 describe("usage log and budget", () => {

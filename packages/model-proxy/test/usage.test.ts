@@ -178,3 +178,159 @@ describe("env helpers", () => {
     });
   });
 });
+
+const OPENAI_USAGE = { usage: { prompt_tokens: 11, completion_tokens: 5 } };
+const OPENAI_EXPECTED = { inputTokens: 11, outputTokens: 5, cacheTokens: 0 };
+const ZERO = { inputTokens: 0, outputTokens: 0, cacheTokens: 0 };
+const MULTILINE_JSON = [
+  'data: {"usage":',
+  'data: {"prompt_tokens": 11,',
+  'data: "completion_tokens": 5}}',
+];
+
+function feed(t: SseUsageTracker, text: string, size = text.length): void {
+  const bytes = enc.encode(text);
+  for (let i = 0; i < bytes.length; i += size) t.push(bytes.slice(i, i + size));
+}
+
+describe("SseUsageTracker SSE framing", () => {
+  for (const [name, nl] of [
+    ["LF", "\n"],
+    ["CRLF", "\r\n"],
+    ["CR", "\r"],
+  ] as const) {
+    it(`reads a multiline data event with ${name} line endings`, () => {
+      const text = MULTILINE_JSON.join(nl) + nl + nl;
+      for (let size = 1; size <= 5; size++) {
+        const t = new SseUsageTracker("openai");
+        feed(t, text, size);
+        expect(t.usage).toEqual(OPENAI_EXPECTED);
+        expect(t.final).toBe(true);
+      }
+    });
+
+    it(`reads single-line events with ${name} line endings`, () => {
+      const t = new SseUsageTracker("openai");
+      const event = `data: ${JSON.stringify(OPENAI_USAGE)}${nl}${nl}`;
+      feed(t, `${event}data: [DONE]${nl}${nl}`, 1);
+      expect(t.usage).toEqual(OPENAI_EXPECTED);
+    });
+  }
+
+  it("treats CRLF split across chunks as one line break", () => {
+    const t = new SseUsageTracker("openai");
+    t.push(enc.encode(`${MULTILINE_JSON[0]}\r`));
+    t.push(enc.encode(`\n${MULTILINE_JSON[1]}\r`));
+    t.push(enc.encode(`\n${MULTILINE_JSON[2]}\r`));
+    t.push(enc.encode("\n"));
+    expect(t.usage).toEqual(ZERO);
+    t.push(enc.encode("\r"));
+    t.push(enc.encode("\n"));
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+  });
+
+  it("treats CR followed by CR in the next chunk as a line end and a blank line", () => {
+    const t = new SseUsageTracker("openai");
+    t.push(enc.encode(`${MULTILINE_JSON.join("\r")}\r`));
+    expect(t.usage).toEqual(ZERO);
+    t.push(enc.encode("\r"));
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+  });
+
+  it("starts a new line when a chunk ending in CR is followed by a non-LF character", () => {
+    const t = new SseUsageTracker("openai");
+    t.push(enc.encode(": ping\r"));
+    t.push(enc.encode(`${MULTILINE_JSON[0]}\r`));
+    t.push(enc.encode(`${MULTILINE_JSON[1]}\r`));
+    t.push(enc.encode(`${MULTILINE_JSON[2]}\r\r`));
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+  });
+
+  it("strips only one leading space after data: and accepts bare data lines", () => {
+    const t = new SseUsageTracker("openai");
+    feed(
+      t,
+      'data:  {"usage":\ndata\ndata:  {"prompt_tokens": 11,\ndata:"completion_tokens": 5}}\n\n',
+    );
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+
+    const spaced = new SseUsageTracker("openai");
+    feed(spaced, `data: \ndata: ${JSON.stringify(OPENAI_USAGE)}\n\n`);
+    expect(spaced.usage).toEqual(OPENAI_EXPECTED);
+  });
+
+  it("keeps buffered data across other fields and comments", () => {
+    const t = new SseUsageTracker("openai");
+    feed(
+      t,
+      'data: {"usage":\nevent: message\nid: 7\n: keep-alive\nretry: 100\ndata: {"prompt_tokens": 11,\ndata: "completion_tokens": 5}}\n\n',
+    );
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+  });
+
+  it("ignores blank lines, [DONE] and non-JSON events without losing later usage", () => {
+    const t = new SseUsageTracker("openai");
+    feed(t, "\n\r\n\rdata:\n\ndata: [DONE]\n\ndata: not json\ndata: still not\n\nevent: ping\n\n");
+    expect(t.usage).toEqual(ZERO);
+    feed(t, `data: ${JSON.stringify(OPENAI_USAGE)}\n\n`);
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+  });
+
+  it("still reads a single-line data event before its blank line arrives", () => {
+    const t = new SseUsageTracker("openai");
+    feed(t, `data: ${JSON.stringify(OPENAI_USAGE)}\n`);
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+  });
+
+  it("flushes a trailing multiline event without a blank line on end, once", () => {
+    const t = new SseUsageTracker("openai");
+    feed(t, MULTILINE_JSON.join("\n"));
+    expect(t.usage).toEqual(ZERO);
+    t.end();
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+    t.end();
+    t.push(enc.encode(`data: ${JSON.stringify({ usage: { prompt_tokens: 1 } })}\n\n`));
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+  });
+
+  it("flushes a trailing single-line event terminated by CR on end", () => {
+    const t = new SseUsageTracker("anthropic");
+    const delta = { type: "message_delta", usage: { output_tokens: 9 } };
+    feed(t, `event: message_delta\rdata: ${JSON.stringify(delta)}\r`);
+    t.end();
+    expect(t.usage).toEqual({ inputTokens: 0, outputTokens: 9, cacheTokens: 0 });
+    expect(t.final).toBe(true);
+  });
+
+  it("flushes a trailing unterminated data line on end", () => {
+    const t = new SseUsageTracker("openai");
+    feed(t, `data: ${JSON.stringify(OPENAI_USAGE)}`);
+    expect(t.usage).toEqual(ZERO);
+    t.end();
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+  });
+
+  it("handles multibyte UTF-8 characters split across chunks", () => {
+    const t = new SseUsageTracker("openai");
+    const text =
+      'data: {"text": "héllo ✓",\ndata: "usage": {"prompt_tokens": 11, "completion_tokens": 5}}\n\n';
+    feed(t, text, 1);
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+  });
+
+  it("drops an event that grows past the size cap and resumes at the next event", () => {
+    const t = new SseUsageTracker("openai");
+    const filler = `data: ${"x".repeat(1024)}\n`;
+    for (let i = 0; i < 1100; i++) t.push(enc.encode(filler));
+    t.push(enc.encode(`data: ${JSON.stringify(OPENAI_USAGE)}\n\n`));
+    expect(t.usage).toEqual(ZERO);
+    t.push(enc.encode("\n"));
+    t.push(enc.encode(`data: ${JSON.stringify(OPENAI_USAGE)}\n\n`));
+    expect(t.usage).toEqual(OPENAI_EXPECTED);
+
+    const longLine = new SseUsageTracker("openai");
+    longLine.push(enc.encode(`data: ${"y".repeat(1_100_000)}`));
+    longLine.push(enc.encode(`\n\ndata: ${JSON.stringify(OPENAI_USAGE)}\n\n`));
+    expect(longLine.usage).toEqual(OPENAI_EXPECTED);
+  });
+});

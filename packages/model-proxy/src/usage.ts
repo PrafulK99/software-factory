@@ -107,6 +107,8 @@ export function mergeUsage(a: Usage, b: Usage): Usage {
   };
 }
 
+const MAX_SSE_EVENT_CHARS = 1_048_576;
+
 /** Watches SSE bytes as they pass and keeps the running usage. It never changes the bytes. */
 export class SseUsageTracker {
   usage: Usage = ZERO_USAGE;
@@ -123,26 +125,92 @@ export class SseUsageTracker {
   final = false;
   #provider: Provider;
   #decoder = new TextDecoder();
-  #buffer = "";
+  #line = "";
+  #afterCr = false;
+  #dataLines: string[] = [];
+  #lineHasContent = false;
+  #dataLength = 0;
+  #oversized = false;
+  #ended = false;
 
   constructor(provider: Provider) {
     this.#provider = provider;
   }
 
   push(chunk: Uint8Array): void {
-    this.#buffer += this.#decoder.decode(chunk, { stream: true });
-    let idx = this.#buffer.indexOf("\n");
-    while (idx !== -1) {
-      const line = this.#buffer.slice(0, idx).replace(/\r$/, "");
-      this.#buffer = this.#buffer.slice(idx + 1);
-      this.#line(line);
-      idx = this.#buffer.indexOf("\n");
+    if (this.#ended) return;
+    this.#scan(this.#decoder.decode(chunk, { stream: true }));
+  }
+
+  end(): void {
+    if (this.#ended) return;
+    this.#ended = true;
+    this.#scan(this.#decoder.decode());
+    if (!this.#afterCr && this.#lineHasContent) this.#endLine();
+    this.#afterCr = false;
+    if (!this.#oversized) this.#dispatchEvent();
+  }
+
+  #scan(text: string): void {
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i] as string;
+      if (this.#afterCr) {
+        this.#afterCr = false;
+        if (ch === "\n") continue;
+      }
+      if (ch === "\n" || ch === "\r") {
+        this.#endLine();
+        this.#afterCr = ch === "\r";
+      } else {
+        this.#lineHasContent = true;
+        if (this.#oversized) continue;
+        this.#line += ch;
+        if (this.#line.length + this.#dataLength > MAX_SSE_EVENT_CHARS) this.#discardEvent();
+      }
     }
   }
 
-  #line(line: string): void {
-    if (!line.startsWith("data:")) return;
-    const data = line.slice(5).trim();
+  #endLine(): void {
+    const line = this.#line;
+    const hadContent = this.#lineHasContent;
+    this.#line = "";
+    this.#lineHasContent = false;
+    if (!hadContent) {
+      if (this.#oversized) this.#oversized = false;
+      else this.#dispatchEvent();
+      return;
+    }
+    if (this.#oversized || line.startsWith(":")) return;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    if (field !== "data") return;
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    this.#dataLength += value.length + 1;
+    if (this.#dataLength > MAX_SSE_EVENT_CHARS) {
+      this.#discardEvent();
+      return;
+    }
+    this.#dataLines.push(value);
+    this.#readData(value);
+  }
+
+  #dispatchEvent(): void {
+    const lines = this.#dataLines;
+    this.#dataLines = [];
+    this.#dataLength = 0;
+    if (lines.length > 1) this.#readData(lines.join("\n"));
+  }
+
+  #discardEvent(): void {
+    this.#oversized = true;
+    this.#line = "";
+    this.#dataLines = [];
+    this.#dataLength = 0;
+  }
+
+  #readData(data: string): void {
+    data = data.trim();
     if (data === "" || data === "[DONE]") return;
     try {
       const event: unknown = JSON.parse(data);
