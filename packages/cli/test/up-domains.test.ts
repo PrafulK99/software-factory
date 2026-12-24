@@ -9,7 +9,9 @@ import {
   type CompiledFactory,
   compileFactory,
   type Effector,
+  memoryBlobStore,
   readFactoryDir,
+  scriptedEffectors,
 } from "@agentrail/workflow";
 import { describe, expect, it, vi } from "vitest";
 import { agentLoader } from "../src/agent-loader.ts";
@@ -27,16 +29,19 @@ import {
   type DomainPorts,
   domainEffectorShapes,
   domainUses,
+  gateConsequence,
   planDomains,
 } from "../src/up-domains.ts";
 import { forgeEffectors, GITLAB_EFFECTOR_SHAPES } from "../src/up-forge.ts";
 import { wireLocalEffectors } from "../src/up-local-agents.ts";
-import { install } from "./phase4-e2e/workspace.ts";
+import { start } from "./phase4-e2e/stack.ts";
+import { compile, install } from "./phase4-e2e/workspace.ts";
 
 const root = new URL("../../../", import.meta.url);
 const STRICT = ["devops.plan-apply", "sre.investigate", "pm.spec-to-issues", "design.update"];
 const LENIENT = ["perf.optimize", "meta.improve"];
-const GATE_ERR = "until it is supplied, that gate errors and the run blocks with gate_error";
+const GATE_ERR =
+  "until it is supplied, that hard_mandatory gate errors and the run blocks with gate_error";
 
 /** Every domain port, as fakes that are never called here. */
 function allPorts(): DomainPorts {
@@ -46,7 +51,7 @@ function allPorts(): DomainPorts {
       savedPlan: fn(),
       apply: {
         read: fn(),
-        verifier: { locks: {} as never, monthlyBudgetUsd: 1, run: fn() },
+        verifier: { locks: { providers: {}, modules: {} }, monthlyBudgetUsd: 1, run: fn() },
         current: fn(),
         broker: { lookup: fn(), submit: fn() },
         run: fn(),
@@ -208,7 +213,7 @@ describe("a port's required members", () => {
     };
     const result = await plan(ports);
     expect(result.warnings).toEqual([
-      "AgentsRuntime.domains.devops.apply is incomplete (supplied without verifier.run, broker): not registered",
+      "AgentsRuntime.domains.devops.apply is incomplete (supplied without verifier.locks.providers, verifier.locks.modules, verifier.run, broker): not registered",
       "AgentsRuntime.domains.sre.runbook is incomplete (withSubmission is not a function): not registered",
       "AgentsRuntime.domains.sre.handoffScan is incomplete (scanner.record is not a function): not registered",
       "AgentsRuntime.domains.pm.tracker is incomplete (supplied without broker.withDispatch, verifyIssueSet): not registered",
@@ -287,14 +292,16 @@ describe("a port's required members", () => {
 });
 
 describe("devops, sre, pm and design without their ports", () => {
-  it("refuse to start, naming the pack, workflow, stage and port", async () => {
+  it("refuse to start for their effectors, naming the pack, workflow, stage and port", async () => {
     await withInstalled(async (factory) => {
       const strict = only(factory, STRICT);
       const plan = await planDomains({ factory: strict, installed: allInstalled });
       const devops = ref(factory, "devops.plan-apply");
-      expect(plan.refusal).toContain(
-        `pack devops: workflow ${devops}, stage plan: gate opa (builtin.devops_opa) needs AgentsRuntime.domains.devops.savedPlan`,
+      // A missing gate port only warns, whatever the pack; the effectors refuse.
+      expect(plan.warnings).toContain(
+        `pack devops: workflow ${devops}, stage plan: gate opa (builtin.devops_opa) needs AgentsRuntime.domains.devops.savedPlan; ${GATE_ERR}`,
       );
+      expect(plan.refusal).not.toContain("gate ");
       expect(plan.refusal).toContain(
         `pack devops: workflow ${devops}, stage apply: effector terraform.apply needs AgentsRuntime.domains.devops.apply`,
       );
@@ -322,7 +329,7 @@ describe("devops, sre, pm and design without their ports", () => {
     });
   }, 30_000);
 
-  it("refuse a port supplied without some of its fields, saying which", async () => {
+  it("refuse an incomplete effector port and warn about an incomplete gate port, saying which", async () => {
     await withInstalled(async (factory) => {
       const ports = allPorts();
       ports.pm = { ...ports.pm, tracker: { broker: { withDispatch: vi.fn() } } as never };
@@ -335,9 +342,12 @@ describe("devops, sre, pm and design without their ports", () => {
       expect(plan.refusal).toContain(
         "needs AgentsRuntime.domains.pm.tracker (supplied without verifyIssueSet)",
       );
-      expect(plan.refusal).toContain(
-        "needs AgentsRuntime.domains.devops.savedPlan (not a function)",
-      );
+      expect(
+        plan.warnings.some((w) =>
+          w.includes("needs AgentsRuntime.domains.devops.savedPlan (not a function)"),
+        ),
+      ).toBe(true);
+      expect(plan.refusal).not.toContain("savedPlan");
       // The ports that are complete are still built; startup stops on the refusal.
       expect(plan.refusal).not.toContain("sre.");
     });
@@ -361,7 +371,7 @@ describe("perf and meta without their evaluators", () => {
         `${perf}, stage confirm: gate bench_compare (builtin.bench_compare) needs AgentsRuntime.domains.perf.bench; ${GATE_ERR}`,
       );
       expect(plan.warnings).toContain(
-        `${perf}, stage generate: gate differential_test (builtin.differential_test) needs AgentsRuntime.domains.perf.bench; until it is supplied, that gate errors in every branch, so no branch is a candidate and the run blocks with policy_denied`,
+        `${perf}, stage generate: gate differential_test (builtin.differential_test) needs AgentsRuntime.domains.perf.bench; until it is supplied, that hard_mandatory gate errors in every branch, so no branch is a candidate and the run blocks with policy_denied`,
       );
     });
   }, 30_000);
@@ -389,6 +399,105 @@ describe("perf and meta without their evaluators", () => {
       expect(plan.evaluators?.perf).toBeUndefined();
     });
   }, 30_000);
+});
+
+/** A devops gate with no effector: a gate-only workflow from a strict pack. */
+const policyCheck = (enforcement: string, publish: boolean) => `apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: acme.policy-check, version: 1 }
+spec:
+  artifacts:
+    plan: { type: acme/plan }
+    verdict: { type: acme/verdict }
+  stages:
+    - { id: draft, kind: agent, agent: perf-frame, outputs: [plan]${publish ? "" : ", gates: [opa]"} }
+${publish ? "    - { id: check, kind: gate, gates: [opa], outputs: [verdict] }\n" : ""}  gates:
+    opa: { kind: builtin.devops_opa, enforcement: ${enforcement} }
+`;
+
+describe("a domain gate without its port", () => {
+  it("says what its enforcement makes the run do", () => {
+    const at = (enforcement: string, more: { fanout?: boolean; outputs?: boolean } = {}) =>
+      gateConsequence({ enforcement, fanout: false, ...more });
+    expect(at("hard_mandatory")).toBe(
+      "that hard_mandatory gate errors and the run blocks with gate_error",
+    );
+    expect(at("soft_mandatory")).toBe(
+      "that soft_mandatory gate errors and the run blocks with gate_error (a person can waive it)",
+    );
+    expect(at("hard_mandatory", { fanout: true })).toBe(
+      "that hard_mandatory gate errors in every branch, so no branch is a candidate and the run blocks with policy_denied",
+    );
+    for (const e of ["advisory", "shadow"]) {
+      expect(at(e)).toBe(
+        `that ${e} gate errors; the error is recorded and the run goes on without its check`,
+      );
+      expect(at(e, { outputs: true })).toBe(
+        `that ${e} gate errors; it doesn't block the pass, but the stage publishes its outputs only from passing gates, so unless another gate reports them the run blocks with gate_error`,
+      );
+    }
+  });
+
+  it("is warned about as the run then behaves, for each enforcement", async () => {
+    const cases = [
+      ["hard_mandatory", false, "blocked gate_error"],
+      ["soft_mandatory", false, "blocked gate_error"],
+      ["advisory", false, "succeeded"],
+      ["shadow", false, "succeeded"],
+      // A gate stage with no input, like meta's mine, publishes its outputs only from passing gates.
+      ["advisory", true, "blocked gate_error"],
+    ] as const;
+    for (const [enforcement, publish, expected] of cases) {
+      const ws = await install();
+      try {
+        await writeFile(
+          join(ws.dir, "workflows", "acme.policy-check.yaml"),
+          policyCheck(enforcement, publish),
+        );
+        const docs = readFactoryDir(ws.dir);
+        if (!docs.ok) throw Error(JSON.stringify(docs.error));
+        const compiled = await compile(ws.dir, docs.value);
+        if (!compiled.ok) throw Error(JSON.stringify(compiled.error));
+        const plan = await planDomains({
+          factory: only(compiled.value, ["acme.policy-check"]),
+          installed: allInstalled,
+        });
+        expect(plan.refusal).toBeUndefined();
+        expect(plan.warnings).toHaveLength(1);
+        const warned = plan.warnings[0]?.includes("the run blocks with gate_error")
+          ? "blocked gate_error"
+          : plan.warnings[0]?.endsWith("the run goes on without its check")
+            ? "succeeded"
+            : plan.warnings[0];
+        const stack = await start({
+          ...ws,
+          factory: compiled.value,
+          blobs: memoryBlobStore(),
+          clock: { now: Date.UTC(2026, 11, 1) },
+          output: () => ({ ok: true }),
+          domains: {},
+          effectors: scriptedEffectors({}),
+        });
+        try {
+          const id = await stack.submit("acme.policy-check");
+          await stack.scheduler.drain();
+          const run = await stack.engine.view(id);
+          const reason = (run?.current as { reason?: string } | undefined)?.reason;
+          const outcome = run?.status === "blocked" ? `blocked ${reason}` : run?.status;
+          expect({ enforcement, publish, outcome, warned }).toEqual({
+            enforcement,
+            publish,
+            outcome: expected,
+            warned: expected,
+          });
+        } finally {
+          await stack.close();
+        }
+      } finally {
+        await ws.close();
+      }
+    }
+  }, 120_000);
 });
 
 describe("with every port supplied", () => {
@@ -663,6 +772,45 @@ describe("factory up --agents with an installed domain pack", () => {
       expect(config.effectorNames).toEqual(EFFECTOR_SHAPES.map((s) => s.name));
       expect(config.domains.effectors).toEqual([]);
       expect(config.domains.evaluators).toBeUndefined();
+    } finally {
+      await ws.close();
+    }
+  }, 30_000);
+
+  it("starts a gate-only workflow from a strict pack with a warning per gate, whatever its enforcement", async () => {
+    const ws = await workspace([]);
+    try {
+      await mkdir(join(ws.repo, ".factory/workflows"), { recursive: true });
+      await writeFile(
+        join(ws.repo, ".factory/workflows/acme.policy-check.yaml"),
+        `apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: acme.policy-check, version: 1 }
+spec:
+  artifacts:
+    change: { type: git/change }
+  stages:
+    - { id: implement, kind: agent, agent: implement, outputs: [change], gates: [opa, base, checkov, cost] }
+  gates:
+    opa: { kind: builtin.devops_opa, enforcement: hard_mandatory }
+    base: { kind: builtin.devops_base_unchanged, enforcement: soft_mandatory }
+    checkov: { kind: builtin.devops_checkov, enforcement: advisory }
+    cost: { kind: builtin.devops_infracost_budget, enforcement: shadow }
+`,
+      );
+      const { config, warnings } = await load(ws.repo, ["--local"]);
+      expect(config.domains.refusal).toBeUndefined();
+      expect(config.factory.get("acme.policy-check")).toBeDefined();
+      const at =
+        "pack devops (not in .factory/factory.lock): workflow acme.policy-check@1, stage implement";
+      const needs = "needs AgentsRuntime.domains.devops.savedPlan; until it is supplied, that";
+      expect(warnings.filter((w) => w.startsWith("pack "))).toEqual([
+        `${at}: gate opa (builtin.devops_opa) ${needs} hard_mandatory gate errors and the run blocks with gate_error`,
+        `${at}: gate base (builtin.devops_base_unchanged) ${needs} soft_mandatory gate errors and the run blocks with gate_error (a person can waive it)`,
+        `${at}: gate checkov (builtin.devops_checkov) ${needs} advisory gate errors; the error is recorded and the run goes on without its check`,
+        `${at}: gate cost (builtin.devops_infracost_budget) ${needs} shadow gate errors; the error is recorded and the run goes on without its check`,
+      ]);
+      expect(config.effectorNames).toEqual(EFFECTOR_SHAPES.map((s) => s.name));
     } finally {
       await ws.close();
     }

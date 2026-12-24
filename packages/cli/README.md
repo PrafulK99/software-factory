@@ -486,12 +486,20 @@ port and the gate kinds or effector it serves).
 
 At startup, `factory up --agents` looks at the gate kinds and effect stages the compiled
 workflows actually use. `.factory/factory.lock` only says whether `factory pack add`
-installed the pack, so a pack workflow copied in by hand is checked the same way:
+installed the pack, so a pack workflow copied in by hand is checked the same way. What is
+missing decides what happens, whatever the pack. A port counts as missing when it is absent or
+incomplete: a required member, nested ones included, is missing, null or not a function.
 
-| Pack | Port missing, or incomplete (a required member, nested ones included, missing, null or not a function) |
+| Missing port | What happens |
 |---|---|
-| `devops`, `sre`, `pm`, `design` | Startup is refused. The message names the pack, workflow, stage, gate or effector, and the missing port. |
-| `perf`, `meta` | A startup warning with the same detail, and other workflows run. Until the port is supplied, the pack's gate errors when a run reaches it. In a gate stage the run blocks with `gate_error`. In a fanout branch (perf's `search.generate`), every branch is disqualified and the run blocks with `policy_denied`. |
+| An effector's (`terraform.apply`, `runbook.exec`, `pm.create_tracker_issues`, `design.publish`) | Startup is refused, as compile refused the unknown effector before. The message names the pack, workflow, stage, effector and missing port. |
+| A gate's, from any pack | A startup warning with the same detail, and the workflow starts. When a run reaches the gate it errors, and the gate's enforcement decides the rest (below). |
+
+| Gate enforcement | What a run does at a domain gate without its port |
+|---|---|
+| `hard_mandatory` | Blocks with `gate_error`. In a fanout branch (perf's `search.generate`), every branch is disqualified and the run blocks with `policy_denied`. |
+| `soft_mandatory` | The same, but a person can waive the `gate_error`. |
+| `advisory`, `shadow` | The error is recorded and the run goes on without the check. On a gate stage that publishes outputs (meta's `mine`), the outputs come only from passing gates, so the run blocks with `gate_error`. |
 
 Every complete port is registered, and its effector joins the compile catalog, even when no
 current workflow uses it. A run pins its workflow's version, so after a restart it may still

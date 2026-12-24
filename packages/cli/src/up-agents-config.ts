@@ -193,8 +193,8 @@ export async function loadAgentsConfig(
     );
   const factory = args.local ? localFactory(compiled.value, input.owner) : compiled.value;
 
-  // The domain packs the workflows use, and their ports (#384): devops, sre, pm and design
-  // without theirs refuse to start; perf and meta are warned about, and other workflows run.
+  // The domain packs the workflows use, and their ports (#384): a domain effector without its
+  // port refuses startup; a domain gate without its port, from any pack, only warns.
   const domains = await planDomains({
     factory,
     ports: rt.domains,

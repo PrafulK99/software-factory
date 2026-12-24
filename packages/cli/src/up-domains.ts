@@ -8,12 +8,13 @@
  *
  * Every domain gate and effector reaches an outside system through a port: a broker, an
  * evidence source, a bench provider. The packaged CLI has none of them yet, so the ports come
- * only from `AgentsRuntime.domains`, from a host that embeds `factory up`. Without its port:
+ * only from `AgentsRuntime.domains`, from a host that embeds `factory up`. What is missing
+ * decides what happens, whatever the pack:
  *
- * | Pack | What happens |
+ * | Missing port | What happens |
  * |---|---|
- * | devops, sre, pm, design | startup is refused, naming the pack, workflow, stage and port |
- * | perf, meta | a startup warning with the same detail, and other workflows run. When a run reaches the gate it errors: in a gate stage the run blocks with `gate_error`; in a fanout branch every branch is disqualified, and the run blocks with `policy_denied` |
+ * | an effector's (devops, sre, pm, design) | startup is refused, naming the pack, workflow, stage and port, as before #384: compile refused the unknown effector |
+ * | a gate's (any pack) | a startup warning with the same detail, and the workflow starts, as before #384. When a run reaches the gate it errors, with the gate's enforcement: see `gateConsequence` |
  *
  * A port with a required member missing or null, nested ones included, or of the wrong type
  * (a method that isn't a function), counts as missing, and says which, by path. Every
@@ -105,7 +106,7 @@ const PORTS: Readonly<Record<string, Need>> = {
   "devops.savedPlan": fn,
   "devops.apply": {
     read: fn,
-    verifier: { locks: {}, monthlyBudgetUsd: "value", run: fn },
+    verifier: { locks: { providers: {}, modules: {} }, monthlyBudgetUsd: "value", run: fn },
     current: fn,
     broker: { lookup: fn, submit: fn },
     run: fn,
@@ -159,9 +160,6 @@ export const DOMAIN_EFFECTOR_PORTS: Readonly<Record<string, string>> = {
   "pm.create_tracker_issues": "pm.tracker",
   "design.publish": "design.publication",
 };
-
-/** Packs whose missing evaluators are a warning: their gate blocks the run, not the factory. */
-const WARN_ONLY: ReadonlySet<Pack> = new Set(["perf", "meta"]);
 
 /** A port object that fails every call: enough to read an effector's shape, and no more. */
 const inert = new Proxy(
@@ -224,6 +222,10 @@ export type DomainUse = {
   what: string;
   /** A gate each fanout branch runs (not the merge's `integrate` gates). */
   fanout: boolean;
+  /** A gate's enforcement, as the workflow declares it (`hard_mandatory` when it doesn't). */
+  enforcement?: string;
+  /** A gate of a gate stage that publishes outputs: they come only from passing gates. */
+  outputs?: boolean;
 };
 
 type Loose = Record<string, unknown>;
@@ -236,28 +238,37 @@ export function domainUses(factory: CompiledFactory): DomainUse[] {
   for (const w of factory.workflows) {
     const workflow = `${w.pin.name}@${w.pin.version}`;
     const seen = new Set<string>();
-    const add = (stage: string, port: string, what: string, fanout: boolean) => {
-      const key = `${workflow}\0${stage}\0${what}`;
+    const add = (use: Omit<DomainUse, "pack" | "workflow">) => {
+      const key = `${workflow}\0${use.stage}\0${use.what}`;
       if (seen.has(key)) return;
       seen.add(key);
-      uses.push({ pack: port.split(".")[0] as Pack, port, workflow, stage, what, fanout });
+      uses.push({ pack: use.port.split(".")[0] as Pack, workflow, ...use });
     };
     const visit = (stage: Loose, id: string, branch = false) => {
       const integrate = stage.integrate as Loose | undefined;
       // A fanout's own gates run in each branch; its `integrate` gates run once, on the merge.
-      const gates = (refs: unknown, fanout: boolean) => {
+      const gates = (refs: unknown, fanout: boolean, outputs = false) => {
         for (const ref of names(refs)) {
-          const kind = w.gates[ref]?.kind;
-          const port = kind === undefined ? undefined : DOMAIN_GATE_PORTS[kind];
-          if (port) add(id, port, `gate ${ref} (${kind})`, fanout);
+          const gate = w.gates[ref] as { kind?: string; enforcement?: string } | undefined;
+          const port = gate?.kind === undefined ? undefined : DOMAIN_GATE_PORTS[gate.kind];
+          if (port)
+            add({
+              port,
+              stage: id,
+              what: `gate ${ref} (${gate?.kind})`,
+              fanout,
+              enforcement: gate?.enforcement ?? "hard_mandatory",
+              outputs,
+            });
         }
       };
-      gates(stage.gates, branch || stage.kind === "fanout");
+      const publishes = stage.kind === "gate" && names(stage.outputs).length > 0;
+      gates(stage.gates, branch || stage.kind === "fanout", publishes);
       gates(integrate?.gates, branch);
       gates(stage.preconditions, branch);
       if (stage.kind === "effect" && typeof stage.effector === "string") {
         const port = DOMAIN_EFFECTOR_PORTS[stage.effector];
-        if (port) add(id, port, `effector ${stage.effector}`, branch);
+        if (port) add({ port, stage: id, what: `effector ${stage.effector}`, fanout: branch });
       }
       // A loop's body, and a fanout's branch stage (which has the fanout's id).
       if (Array.isArray(stage.body))
@@ -315,14 +326,32 @@ function portProblem(ports: DomainPorts | undefined, port: string): string | und
   return problems.length ? problems.join("; ") : undefined;
 }
 
+/**
+ * What a run does at a domain gate with no evaluator: the gate engine records `error`, and its
+ * enforcement decides the rest (gates/enforce.ts, workflow/decide/gates.ts).
+ */
+export function gateConsequence(use: Pick<DomainUse, "fanout" | "enforcement" | "outputs">) {
+  const mandatory = use.enforcement === "hard_mandatory" || use.enforcement === "soft_mandatory";
+  if (mandatory) {
+    const waive = use.enforcement === "soft_mandatory" ? " (a person can waive it)" : "";
+    return use.fanout
+      ? `that ${use.enforcement} gate errors in every branch, so no branch is a candidate and the run blocks with policy_denied`
+      : `that ${use.enforcement} gate errors and the run blocks with gate_error${waive}`;
+  }
+  // advisory and shadow: the error is recorded and the pass is satisfied.
+  return use.outputs
+    ? `that ${use.enforcement} gate errors; it doesn't block the pass, but the stage publishes its outputs only from passing gates, so unless another gate reports them the run blocks with gate_error`
+    : `that ${use.enforcement} gate errors; the error is recorded and the run goes on without its check`;
+}
+
 export type DomainPlan = {
   /** For `buildEvaluators`'s `domains`: absent when nothing is registered. */
   evaluators?: DomainEvaluatorsInput;
   /** The domain effectors, built from their ports. */
   effectors: Effector[];
-  /** perf and meta without their ports, and unknown or incomplete ports. */
+  /** Gates without their ports, and unknown or incomplete ports. */
   warnings: string[];
-  /** devops, sre, pm and design without their ports: why startup can't go on. */
+  /** Effectors without their ports: why startup can't go on. */
   refusal?: string;
 };
 
@@ -353,15 +382,10 @@ export async function planDomains(input: {
       `pack ${use.pack}${installed.has(use.pack) ? "" : " (not in .factory/factory.lock)"}: ` +
       `workflow ${use.workflow}, stage ${use.stage}: ${use.what} needs AgentsRuntime.domains.${use.port}` +
       (problem ? ` (${problem})` : "");
-    if (WARN_ONLY.has(use.pack))
-      warnings.push(
-        `${line}; until it is supplied, ${
-          use.fanout
-            ? "that gate errors in every branch, so no branch is a candidate and the run blocks with policy_denied"
-            : "that gate errors and the run blocks with gate_error"
-        }`,
-      );
-    else refusals.push(line);
+    // A missing effector refuses startup (before #384 compile refused it); a missing gate
+    // evaluator only warns (before #384 the workflow started and the gate errored in the run).
+    if (use.enforcement === undefined) refusals.push(line);
+    else warnings.push(`${line}; until it is supplied, ${gateConsequence(use)}`);
   }
   // An unknown port, or an incomplete one no workflow uses, is said, never silently dropped.
   for (const [pack, keys] of Object.entries(ports ?? {}))
@@ -420,7 +444,7 @@ export async function planDomains(input: {
     warnings,
     ...(refusals.length
       ? {
-          refusal: `the domain packs these workflows use need ports factory up doesn't have:\n${refusals.map((r) => `  ${r}`).join("\n")}\nSupply them through AgentsRuntime.domains (a host embedding factory up), or remove those workflows from .factory/`,
+          refusal: `the domain effectors these workflows use need ports factory up doesn't have:\n${refusals.map((r) => `  ${r}`).join("\n")}\nSupply them through AgentsRuntime.domains (a host embedding factory up), or remove those workflows from .factory/`,
         }
       : {}),
   };

@@ -69,9 +69,9 @@ export interface AgentsRuntime {
   /**
    * The ports of the Phase 4 domain packs (#384, up-domains.ts): brokers, evidence sources and
    * bench providers. Every complete port is registered, even one no current workflow uses, since
-   * a pinned run may still need it. The packaged CLI supplies none, so a workflow that uses
-   * devops, sre, pm or design is refused, and perf or meta is warned about, until a host
-   * embedding `factory up` supplies them here.
+   * a pinned run may still need it. The packaged CLI supplies none, so until a host embedding
+   * `factory up` supplies them here, a workflow with a domain effector (devops, sre, pm, design)
+   * refuses startup, and one with a domain gate, from any pack, starts with a warning.
    */
   domains?: DomainPorts;
   /** Intake and GitHub review polling (default 30 s). */
