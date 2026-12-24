@@ -25,6 +25,7 @@ import type {
 import type { InputGate } from "./up-agents-input.ts";
 import type { UpArgs } from "./up-args.ts";
 import type { wireContextPrompt } from "./up-context-prompt.ts";
+import type { DomainPorts } from "./up-domains.ts";
 import type { wireFactoryMcp } from "./up-factory-mcp.ts";
 import type { FindingsSchedule } from "./up-findings.ts";
 import type { BotIdentity } from "./up-github.ts";
@@ -65,6 +66,14 @@ export interface AgentsRuntime {
   /** The verifier sandbox for execution gates. Default: Docker. */
   verifier?: VerifierSettings;
   judge?: JudgeAccess;
+  /**
+   * The ports of the Phase 4 domain packs (#384, up-domains.ts): brokers, evidence sources and
+   * bench providers. Every complete port is registered, even one no current workflow uses, since
+   * a pinned run may still need it. The packaged CLI supplies none, so a workflow that uses
+   * devops, sre, pm or design is refused, and perf or meta is warned about, until a host
+   * embedding `factory up` supplies them here.
+   */
+  domains?: DomainPorts;
   /** Intake and GitHub review polling (default 30 s). */
   intervalMs?: number;
   /** The scheduler's idle poll and the run watcher (default 1 s). */

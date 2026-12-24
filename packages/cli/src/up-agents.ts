@@ -14,6 +14,7 @@
  * | git proxy | `factory-net git-proxy`, supervised (up-git-proxy.ts) |
  * | gate passes, blobs, check runs | `createGatePassRunner`, `directoryBlobStore`, `createAgentCheckPublisher` (@agentrail/verify) |
  * | effectors | `createEffectors` (@agentrail/effectors), with the App's bot login and the web app's URL |
+ * | domain packs' gates and effectors | up-domains.ts: every complete port in `AgentsRuntime.domains`, used or not, checked against what the workflows use (#384) |
  * | intake | `createWorkIntake` (@agentrail/intake): issue and schedule sources |
  * | GitHub reviews | up-reviews.ts, into `Coordinator.act` |
  * | after the merge | up-reviews.ts's forge observer: the merge queue, `verify_live`'s checks, the revert PR, the revert watch |
@@ -99,6 +100,7 @@ import { startAgentsRuntime } from "./up-agents-runtime.ts";
 import type { AgentsInput, AgentsStarted } from "./up-agents-types.ts";
 import { wireContext, workItemContextSeeds } from "./up-context.ts";
 import { wireContextPrompt, wireCoordinatorCredentials } from "./up-context-prompt.ts";
+import { addDomainEffectors } from "./up-domains.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess } from "./up-factory-mcp.ts";
 import { coordinatorFilteredDomain } from "./up-filtered.ts";
@@ -195,6 +197,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     repoOwner,
     pushWiring,
     forge,
+    domains,
   } = config;
 
   // The team's current directory for MCP, requesters, reviews and Slack.
@@ -322,6 +325,15 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   // workflow can name GitHub's (compile refuses them in forge mode), and the engine's effector
   // set stays the catalog it promised (#94).
   if (forge) effectors.splice(0, effectors.length, ...forgeEffectors(forge));
+  // The domain packs' effectors (#384) use only their ports, so they run in every mode, --forge
+  // and --local included: none that compile accepted is dropped (up-domains.ts).
+  // Defensive: planDomains already rules out a missing or duplicate domain effector here.
+  try {
+    addDomainEffectors(effectors, domains.effectors, factory);
+  } catch (error) {
+    await stopProxies();
+    throw error;
+  }
 
   // 7. The engine, with the context domain (solo mode too) and, with MCP, the connection check.
   const context = wireContext({
@@ -569,6 +581,8 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     evaluators: buildEvaluators({
       github,
       ...(judge && typeof judge !== "string" ? { judge } : {}),
+      // The domain packs' gates (#384), for every complete port supplied.
+      ...(domains.evaluators && { domains: domains.evaluators }),
     }),
     verifier: rt.verifier ?? { isolation: "docker", ...(gitAuth && { gitAuth }) },
     ...(checks && { checks }),

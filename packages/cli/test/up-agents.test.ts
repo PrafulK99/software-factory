@@ -37,6 +37,7 @@ import {
   git,
 } from "../../agent-stage/test/support.ts";
 import { startUp, type UpRuntime, type UpStarted } from "../src/up.ts";
+import type { DomainPorts } from "../src/up-domains.ts";
 import { DEFAULT_RUN_MAX_TOKENS, spendOf } from "../src/up-model-proxy.ts";
 import { type AgentForge, agentForge } from "./agent-forge.ts";
 import { sshFakeHarness, sshFixtureConfig, useSshFixture } from "./up-ssh-fixture.ts";
@@ -82,6 +83,33 @@ extends: dev.issue-to-pr@1
 spec:
   stages:
     - { id: implement, gates: { remove: [secret_scan, fail_to_pass, required_checks, ai_review] } }
+`;
+
+// A domain pack's gate and effector (sre's, #384) behind an approval of the one artifact the
+// runbook effector accepts. Their ports are fakes passed through AgentsRuntime.domains.
+const DOMAIN_WORKFLOW_YAML = `apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: acme.issue-to-pr, version: 1 }
+spec:
+  artifacts:
+    mitigation_plan: { type: git/change }
+  stages:
+    - id: implement
+      kind: agent
+      permissions: workspace_write
+      outputs: [mitigation_plan]
+      gates: [dry_run]
+    - { id: approve, kind: approval, policy: mitigation }
+    - { id: act, kind: effect, effector: runbook.exec, input: mitigation_plan }
+  gates:
+    dry_run: { kind: builtin.runbook_dry_run, enforcement: hard_mandatory }
+  approvals:
+    mitigation:
+      approvers: { resolver: requester }
+      count: 1
+      exclude: [agent]
+      binds_to: mitigation_plan
+      decisions: [approve, reject]
 `;
 
 const TRIAGE = JSON.stringify({
@@ -151,6 +179,8 @@ async function setup(
     maxCostUsd?: number;
     /** Written to `prices.json` in the checkout and passed as `--prices prices.json`. */
     prices?: string;
+    /** `AgentsRuntime.domains`: the domain packs' ports (#384). */
+    domains?: DomainPorts;
   } = {},
 ): Promise<Setup> {
   const forge =
@@ -290,6 +320,7 @@ async function setup(
       // After the merge: look often, and don't wait for CI this forge doesn't have.
       observeMs: 25,
       liveGraceMs: 0,
+      ...(options.domains ? { domains: options.domains } : {}),
     },
   };
   const result = await startUp(
@@ -882,6 +913,70 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     },
     180_000,
   );
+
+  it("runs a domain pack's gate and effector from AgentsRuntime.domains in the engine and scheduler", async () => {
+    const previews: { gate: string; hash: string }[] = [];
+    const submissions: { runId: string; effect: string; binding?: string }[] = [];
+    const domains: DomainPorts = {
+      sre: {
+        runbookDryRun: async (ctx) => {
+          previews.push({ gate: ctx.gate.name, hash: ctx.change.artifactHash });
+          return { hash: ctx.change.artifactHash };
+        },
+        runbook: {
+          withSubmission: async (request) => {
+            submissions.push({
+              runId: request.runId,
+              effect: request.effect,
+              ...(request.approval?.bindsTo[0] && { binding: request.approval.bindsTo[0].name }),
+            });
+            return "applied";
+          },
+        },
+      },
+    };
+    s = await setup(dir, FIX, { workflowYaml: DOMAIN_WORKFLOW_YAML, domains });
+    expect(s.warnings.filter((w) => w.includes("AgentsRuntime.domains"))).toEqual([]);
+    const runId = await labelAndStart(s);
+
+    // buildEvaluators got the domain evaluator: the agent stage's gate pass ran it.
+    const d = await until(
+      s,
+      runId,
+      (x) => openApproval(x, "mitigation") !== undefined,
+      "the mitigation approval",
+    );
+    expect(previews.map((p) => p.gate)).toEqual(["dry_run"]);
+    const approval = openApproval(d, "mitigation");
+    const decided = await fetch(`${s.started.url}${API_ROUTES.runActions.replace(":id", runId)}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: s.started.url,
+        "idempotency-key": "approve-1",
+      },
+      body: JSON.stringify({
+        kind: "decide",
+        approvalId: approval?.approvalId,
+        decision: "approve",
+        bindsTo: approval?.bindsTo,
+      }),
+    });
+    expect(decided.status).toBe(202);
+
+    // The engine accepted the effect and the scheduler applied it through the real runbook
+    // effector, which called the fake broker with the approved artifact.
+    await until(s, runId, (x) => x.run.status === "succeeded", "succeeded");
+    expect(submissions).toEqual([{ runId, effect: "runbook.exec", binding: "mitigation_plan" }]);
+    // The engine requested the effect (it knew the effector) and the scheduler ran it.
+    const events = (await allEvents(s)).filter(
+      (e) => (e.payload as { effect?: string }).effect === "runbook.exec",
+    );
+    expect(events.map((e) => e.type)).toEqual(
+      expect.arrayContaining(["effect.requested", "effect.succeeded"]),
+    );
+    expect(events.some((e) => e.type === "effect.failed")).toBe(false);
+  }, 30_000);
 
   it("feeds a failed gate pass back to the next attempt, which fixes it", async () => {
     s = await setup(dir, FIX_SECOND_TIME);

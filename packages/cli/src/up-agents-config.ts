@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { listPacks } from "@agentrail/config";
 import type { Admission, Integrations, WorkflowsResponse } from "@agentrail/contracts";
 import { createGitHubClient, type GitHubClient } from "@agentrail/github";
 import { repository, type WorkSourceConfig } from "@agentrail/intake";
@@ -18,6 +19,7 @@ import { EFFECTOR_SHAPES } from "./up-agents-effectors.ts";
 import type { AgentsInput, AgentsRuntime } from "./up-agents-types.ts";
 import type { UpArgs } from "./up-args.ts";
 import type { wireCoordinatorCredentials } from "./up-context-prompt.ts";
+import { domainEffectorShapes, planDomains } from "./up-domains.ts";
 import {
   bindForgeDirectory,
   connectForge,
@@ -173,7 +175,13 @@ export async function loadAgentsConfig(
   // With a forge there is no GitHub connection, so GitHub's and Linear's effectors are not
   // registered either: workflows are compiled against what can actually run, and one that
   // names an unavailable effector is refused before any agent starts (#94).
-  const catalog = args.forge ? forgeShapes : [...EFFECTOR_SHAPES, ...extraShapes];
+  // The domain packs' effectors (#384) exist where `.factory/` names them or a complete port is
+  // supplied (a pinned run may still name one). They use only their ports, never a forge's
+  // API, so they join the forge's catalog too (up-domains.ts).
+  const domainShapes = domainEffectorShapes(documents, rt.domains);
+  const catalog = args.forge
+    ? [...forgeShapes, ...domainShapes]
+    : [...EFFECTOR_SHAPES, ...extraShapes, ...domainShapes];
   const effectorNames = catalog.map((e) => e.name);
   const compiled = await compileFactory(documents, {
     loadAgent: agentLoader(factoryDir),
@@ -184,6 +192,21 @@ export async function loadAgentsConfig(
       `.factory/ doesn't compile:\n${compiled.error.map((e) => `  ${e.file}${e.path ? ` ${e.path}` : ""}: ${e.message}`).join("\n")}`,
     );
   const factory = args.local ? localFactory(compiled.value, input.owner) : compiled.value;
+
+  // The domain packs the workflows use, and their ports (#384): devops, sre, pm and design
+  // without theirs refuse to start; perf and meta are warned about, and other workflows run.
+  const domains = await planDomains({
+    factory,
+    ports: rt.domains,
+    installed: async () => {
+      const listed = await listPacks(input.root);
+      if (listed.ok) return new Set(listed.value.map((p) => p.name));
+      warn(`cannot read .factory/factory.lock: ${listed.error}`);
+      return new Set();
+    },
+  });
+  for (const w of domains.warnings) warn(w);
+  if (domains.refusal) fail(domains.refusal);
 
   // Prices: `--prices <file>` lets the model proxy enforce each run's dollar cap. Without a
   // price a model keeps only the token cap, and the warning says which workflows that affects.
@@ -426,5 +449,6 @@ export async function loadAgentsConfig(
     repoOwner,
     pushWiring,
     forge,
+    domains,
   };
 }

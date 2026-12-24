@@ -475,6 +475,37 @@ serving workers, and subgroups in `--repo` (GitLab). Merges and reverts refuse (
 `revert_unavailable`) until a merge policy and a revert backend are supplied, and push intake
 sources (Sentry, PagerDuty, Linear) are refused at startup.
 
+### Domain packs with `factory up --agents`
+
+The Phase 4 packs (`devops`, `sre`, `pm`, `design`, `perf`, `meta`) bring gates and effectors
+that reach outside systems through ports: a Terraform apply broker, a runbook broker, a PM
+tracker, Figma and Storybook publishing, a signed bench provider, ledger lineage and holdout
+custody. The packaged CLI has none of these adapters yet. A host that embeds `factory up`
+supplies them through `AgentsRuntime.domains` (`packages/cli/src/up-domains.ts` lists each
+port and the gate kinds or effector it serves).
+
+At startup, `factory up --agents` looks at the gate kinds and effect stages the compiled
+workflows actually use. `.factory/factory.lock` only says whether `factory pack add`
+installed the pack, so a pack workflow copied in by hand is checked the same way:
+
+| Pack | Port missing, or incomplete (a required member, nested ones included, missing, null or not a function) |
+|---|---|
+| `devops`, `sre`, `pm`, `design` | Startup is refused. The message names the pack, workflow, stage, gate or effector, and the missing port. |
+| `perf`, `meta` | A startup warning with the same detail, and other workflows run. Until the port is supplied, the pack's gate errors when a run reaches it. In a gate stage the run blocks with `gate_error`. In a fanout branch (perf's `search.generate`), every branch is disqualified and the run blocks with `policy_denied`. |
+
+Every complete port is registered, and its effector joins the compile catalog, even when no
+current workflow uses it. A run pins its workflow's version, so after a restart it may still
+need an effector `.factory/` no longer names. An unknown port, or an incomplete one that no
+workflow uses, is reported and not registered. Domain effectors use only their ports, so they
+run the same with `--forge` and `--local`. With no domain workflows and no ports, nothing
+changes: the effector catalog and the gate evaluators are the ones above.
+
+A host should keep supplying a domain port until every run that uses it has finished, even
+after removing the workflow from `.factory/`. A pinned run still reaches its gate or effect,
+and without the port it blocks (`gate_error`, or `policy_denied` with "The effector … isn't
+installed"). Rolling back to an older CLI can't finish those runs either: a release without
+`up-domains.ts` registers no domain gates or effectors at all.
+
 ## `factory github-app`
 
 - `factory github-app create [--org <org>] [--preset 1a|1b] [--actions-write] [--webhook-url <url>] [--ghes <host>] [--name <name>] [--no-wait]` opens GitHub's App registration page, saves the credentials locally (`@agentrail/github-app`), and prints the install link. By default it then waits for the installation and saves its id; `--no-wait` returns after printing the link. `--actions-write` also requests `actions: write`, which `github.approve_workflow_run` needs; it also lets the App cancel, re-run and dispatch workflows.
