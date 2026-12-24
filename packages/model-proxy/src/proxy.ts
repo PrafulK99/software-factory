@@ -721,13 +721,8 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     // Streaming: pass bytes through untouched, watching usage on the side.
     const tracker = new SseUsageTracker(provider);
     const reader = res.body.getReader();
-    const settledBefore = opts.registry.settledTokens(runId);
     const limit = opts.registry.maxTokens(runId);
-    const stageLimit =
-      reservation?.stageLeaseId === undefined
-        ? undefined
-        : opts.registry.stageTokensRemaining(runId, reservation.stageLeaseId);
-    const settledUsdBefore = opts.registry.settledUsd(runId);
+    const stageLeaseId = reservation?.stageLeaseId;
     const usdLimit = opts.registry.maxUsd(runId);
     const streamPrice = model ? opts.registry.priceOf(model, provider) : undefined;
     const cutIfOverBudget = (
@@ -735,14 +730,18 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
       abortUpstream: boolean,
     ): boolean => {
       const tokens = totalTokens(tracker.usage);
-      const overTokens = settledBefore + tokens > limit;
+      const overTokens = opts.registry.settledTokens(runId) + tokens > limit;
+      const stageLimit =
+        stageLeaseId === undefined
+          ? undefined
+          : opts.registry.stageTokensRemaining(runId, stageLeaseId);
       const overStage = stageLimit !== undefined && tokens > stageLimit;
       const overUsd =
         usdLimit !== undefined &&
         streamPrice !== undefined &&
-        settledUsdBefore + usageCostUsd(streamPrice, tracker.usage) > usdLimit;
+        opts.registry.settledUsd(runId) + usageCostUsd(streamPrice, tracker.usage) > usdLimit;
       if (!(overTokens || overStage || overUsd)) return false;
-      const msg = `event: error\ndata: ${JSON.stringify({
+      const msg = `\n\nevent: error\ndata: ${JSON.stringify({
         type: "error",
         error: {
           type: "budget_exceeded",

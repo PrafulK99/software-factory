@@ -489,10 +489,55 @@ describe("streaming", () => {
       body: JSON.stringify({ model: "gpt-test", stream: true, max_completion_tokens: 50 }),
     });
     const text = await res.text();
-    expect(text.startsWith(body)).toBe(true);
-    expect(text.slice(body.length)).toContain("budget_exceeded");
+    expect(text.startsWith(`${body}\n\n`)).toBe(true);
+    const injected = text.slice(body.length + 2);
+    expect(injected.startsWith("event: error\ndata: ")).toBe(true);
+    expect(injected.endsWith("\n\n")).toBe(true);
+    const payload = JSON.parse(injected.slice("event: error\ndata: ".length, -2)) as {
+      error: { type: string };
+    };
+    expect(payload.error.type).toBe("budget_exceeded");
     expect(records.at(-1)?.outcome).toBe("cut_budget");
     expect(records.at(-1)?.usage).toEqual({ inputTokens: 20, outputTokens: 400, cacheTokens: 0 });
+  });
+
+  it("cuts a stream at the end when another request settled past the budget meanwhile", async () => {
+    const finishers: Array<() => void> = [];
+    upstream.respond(
+      (_req, res) =>
+        new Promise<void>((resolve) => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write('data: {"choices":[]}\n\n');
+          finishers.push(() => {
+            res.end('data: {"usage":\ndata: {"prompt_tokens": 100, "completion_tokens": 100}}');
+            resolve();
+          });
+        }),
+    );
+    const token = await registry.issue(grant({ budget: { maxTokens: 300 } }));
+    const call = () =>
+      fetch(`${proxy.url}/openai/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ model: "gpt-test", stream: true, max_completion_tokens: 50 }),
+      });
+    const first = await call();
+    for (let i = 0; i < 100 && finishers.length < 1; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const second = await call();
+    for (let i = 0; i < 100 && finishers.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(finishers).toHaveLength(2);
+    finishers[0]?.();
+    const firstText = await first.text();
+    expect(firstText).not.toContain("budget_exceeded");
+    expect(records.at(-1)?.outcome).toBe("ok");
+    finishers[1]?.();
+    const secondText = await second.text();
+    expect(secondText).toContain("\n\nevent: error\ndata: ");
+    expect(records.map((r) => r.outcome)).toEqual(["ok", "cut_budget"]);
   });
 });
 
