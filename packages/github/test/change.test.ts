@@ -140,3 +140,36 @@ it("leaves the head repository unknown when the fork was deleted, and still read
     "after",
   );
 });
+it("reads a symlink to a directory or to nothing as its target, like the git change reader", async () => {
+  // What the contents API returns for entries that aren't regular files. A symlink to a regular
+  // file comes back as that file (type "file") and is covered above.
+  const entries: Record<string, unknown> = {
+    "skills-link": { type: "symlink", target: "../shared/skills", size: 16, path: "skills-link" },
+    "dangling-link": { type: "symlink", target: "missing/file", size: 12, path: "dangling-link" },
+    "bad-link": { type: "symlink", size: 0, path: "bad-link" },
+    vendor: { type: "submodule", size: 0, path: "vendor", submodule_git_url: "https://x/y.git" },
+    src: [{ type: "file", name: "a.ts", path: "src/a.ts" }],
+  };
+  const entryClient = createGitHubClient({
+    ...fake,
+    tokenProvider: staticToken("test-token-read"),
+    fetch: (url, init) => {
+      const name = new URL(String(url)).pathname.split("/contents/")[1];
+      if (name !== undefined && name in entries)
+        return Promise.resolve(Response.json(entries[name]));
+      return fetch(url, init);
+    },
+  });
+  const { reader } = unwrap(await readPullRequest(entryClient, slug, 7));
+  const text = async (path: string) =>
+    new TextDecoder().decode((await reader.readFile("head", path)) ?? undefined);
+  expect(await text("skills-link")).toBe("../shared/skills");
+  expect(await text("dangling-link")).toBe("missing/file");
+  // A symlink response without a target is malformed: fail rather than report a missing file.
+  await expect(reader.readFile("head", "bad-link")).rejects.toThrow();
+  // Directories and submodules still have no file content.
+  expect(await reader.readFile("head", "src")).toBe(null);
+  expect(await reader.readFile("head", "vendor")).toBe(null);
+  // Regular files are unchanged.
+  expect(await text("new")).toBe("after");
+});
