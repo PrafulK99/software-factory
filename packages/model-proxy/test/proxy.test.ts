@@ -539,6 +539,59 @@ describe("streaming", () => {
     expect(secondText).toContain("\n\nevent: error\ndata: ");
     expect(records.map((r) => r.outcome)).toEqual(["ok", "cut_budget"]);
   });
+
+  it("keeps enforcing the stage cap on an open stream after its lease is revoked", async () => {
+    let finishUpstream = () => {};
+    let markStarted = () => {};
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    upstream.respond(
+      (_req, res) =>
+        new Promise<void>((resolve) => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write('data: {"choices":[]}\n\n');
+          markStarted();
+          finishUpstream = () => {
+            res.end('data: {"usage": {"prompt_tokens": 100, "completion_tokens": 100}}');
+            resolve();
+          };
+        }),
+    );
+    const leaseId = "run-1:implement:1:g1e1";
+    const leaseTokenId = `mt:${leaseId}`;
+    const token = await registry.issueLease({
+      id: leaseTokenId,
+      leaseId,
+      runId: "run-1",
+      providers: ["openai"],
+      models: ["gpt-test"],
+      budget: { maxTokens: 1000 },
+      stageMaxTokens: 150,
+      expiresAt: clock + 60_000,
+      cap: clock + 120_000,
+    });
+    const res = await fetch(`${proxy.url}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: "gpt-test", stream: true, max_completion_tokens: 50 }),
+    });
+    await started;
+    expect(registry.revokeLease(leaseTokenId)).toBe(true);
+    finishUpstream();
+    const text = await res.text();
+    const marker = "\n\nevent: error\ndata: ";
+    const idx = text.indexOf(marker);
+    expect(idx).toBeGreaterThan(-1);
+    const injected = text.slice(idx + marker.length);
+    expect(injected.endsWith("\n\n")).toBe(true);
+    const payload = JSON.parse(injected.slice(0, -2)) as {
+      error: { type: string; message: string };
+    };
+    expect(payload.error.type).toBe("budget_exceeded");
+    expect(payload.error.message).toBe("stage token budget used up");
+    expect(records.at(-1)?.outcome).toBe("cut_budget");
+  });
 });
 
 describe("usage log and budget", () => {

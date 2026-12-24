@@ -723,6 +723,10 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     const reader = res.body.getReader();
     const limit = opts.registry.maxTokens(runId);
     const stageLeaseId = reservation?.stageLeaseId;
+    let lastStageLimit =
+      stageLeaseId === undefined
+        ? undefined
+        : opts.registry.stageTokensRemaining(runId, stageLeaseId);
     const usdLimit = opts.registry.maxUsd(runId);
     const streamPrice = model ? opts.registry.priceOf(model, provider) : undefined;
     const cutIfOverBudget = (
@@ -731,10 +735,12 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     ): boolean => {
       const tokens = totalTokens(tracker.usage);
       const overTokens = opts.registry.settledTokens(runId) + tokens > limit;
-      const stageLimit =
+      const currentStageLimit =
         stageLeaseId === undefined
           ? undefined
           : opts.registry.stageTokensRemaining(runId, stageLeaseId);
+      if (currentStageLimit !== undefined) lastStageLimit = currentStageLimit;
+      const stageLimit = currentStageLimit ?? lastStageLimit;
       const overStage = stageLimit !== undefined && tokens > stageLimit;
       const overUsd =
         usdLimit !== undefined &&
