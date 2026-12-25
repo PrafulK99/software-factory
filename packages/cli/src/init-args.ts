@@ -122,8 +122,11 @@ schemas options:
   --check        Write nothing; exit 1 when the schemas in the repository are missing or differ
                  from this CLI's.
   --modelines    Add or update (default) the \`# yaml-language-server: $schema=…\` first line of
-                 every YAML file in .factory/.
-  --no-editor    Don't touch .vscode/settings.json.
+                 every YAML file in .factory/. Pack-pinned files are left untouched — a pack owns
+                 them and \`factory pack verify\` guards their digests; the default editor mapping
+                 covers them without a modeline (#431).
+  --no-editor    Don't write the editor mapping (.vscode/settings.json). Pack-pinned files rely
+                 on it when present, since they get no modeline.
   --json         Print the result as JSON.
 
 schemas exit codes: 0 written, or up to date; 1 --check found them missing or out of date;

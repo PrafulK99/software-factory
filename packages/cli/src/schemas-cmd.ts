@@ -2,9 +2,10 @@
  * `factory schemas`: the JSON Schemas and the editor mapping in the repository (editor.ts), kept
  * in step with the CLI. `factory init` writes the same files once; this command refreshes them.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { pinnedPaths } from "@agentrail/config";
 import {
   type EditorOutcome,
   modelineFor,
@@ -19,7 +20,15 @@ import { findFactoryDir } from "./workspace.ts";
 export interface FileOutcome {
   /** Path from the project directory, `/`-separated. */
   path: string;
-  action: "created" | "updated" | "unchanged" | "skipped" | "missing" | "stale";
+  action:
+    | "created"
+    | "updated"
+    | "unchanged"
+    | "skipped"
+    | "missing"
+    | "stale"
+    /** A pack pins the file's digest; the command leaves it to the pack (#431). */
+    | "pinned";
   /** Why a file was skipped. */
   why?: string;
 }
@@ -90,12 +99,53 @@ function yamlFiles(dir: string): string[] {
   return out.sort();
 }
 
-/** Adds or updates the schema modeline of every YAML file that has a schema. */
-function writeModelines(factoryDir: string, display: string, write: boolean): FileOutcome[] {
+/**
+ * Whether a pack pins this file. A case-only difference in the name is the same file
+ * only where the filesystem says so: on a case-insensitive disk it is the pinned bytes
+ * and must be left alone, while on a case-sensitive one it is another file that still
+ * gets its modeline (#431).
+ */
+function isPinned(factoryDir: string, abs: string, rel: string, pinned: Set<string>): boolean {
+  const lower = rel.toLowerCase();
+  for (const path of pinned) {
+    if (path.toLowerCase() !== lower) continue;
+    if (path === rel) return true;
+    try {
+      const file = statSync(join(factoryDir, path));
+      const self = statSync(abs);
+      // The same inode under both names: one file, whichever casing the walk found.
+      if (file.dev === self.dev && file.ino === self.ino) return true;
+    } catch {
+      // The pin names a file this checkout doesn't have: no identity to protect.
+    }
+  }
+  return false;
+}
+
+/**
+ * Adds or updates the schema modeline of every YAML file that has a schema. A pack pins
+ * its files' digests (`pinned`, from `factory.lock`), so a modeline edit would break
+ * `factory pack verify` and `factory apply` with "Digest mismatch"; pinned files are left
+ * to the pack, and the editor mapping covers them without a modeline (#431).
+ */
+function writeModelines(
+  factoryDir: string,
+  display: string,
+  write: boolean,
+  pinned: Set<string>,
+): FileOutcome[] {
   const out: FileOutcome[] = [];
   for (const abs of yamlFiles(factoryDir)) {
     const rel = toPosix(relative(factoryDir, abs));
     if (modelineFor(rel) === undefined) continue;
+    if (isPinned(factoryDir, abs, rel, pinned)) {
+      out.push({
+        path: `${display}/${rel}`,
+        action: "pinned",
+        why: "a pack pins it; `factory pack verify` guards its digest",
+      });
+      continue;
+    }
     const text = readFileSync(abs, "utf8");
     const next = withModeline(text, rel);
     if (write && next !== text) writeFileSync(abs, next);
@@ -125,8 +175,19 @@ export function schemas(args: SchemasArgs, rt: CommandRuntime): number {
   }
   const projectDir = dirname(found.root);
   const display = toPosix(relative(projectDir, found.root));
+  // The lock is read before anything is written, so a malformed `factory.lock` surfaces as a
+  // clean error with no file modified — a modeline edit would break the pins it guards (#431).
+  let pinned = new Set<string>();
+  if (args.modelines) {
+    try {
+      pinned = pinnedPaths(found.root);
+    } catch (error) {
+      rt.err(`factory: ${(error as Error).message}; no files were modified\n`);
+      return 2;
+    }
+  }
   const files = writeSchemas(found.root, display, { overwrite: true, write: !args.check });
-  if (args.modelines) files.push(...writeModelines(found.root, display, !args.check));
+  if (args.modelines) files.push(...writeModelines(found.root, display, !args.check, pinned));
   let editor: EditorOutcome | undefined;
   if (args.editor) {
     editor = vscodeSettings(projectDir, found.root, { merge: true, write: !args.check });
@@ -146,6 +207,9 @@ export function schemas(args: SchemasArgs, rt: CommandRuntime): number {
     return ok ? 0 : 1;
   }
   const changed = files.filter((f) => f.action !== "unchanged");
+  // A pinned file is the command leaving the pack alone, not a write: the summary counts
+  // what was written, and says "already up to date" when a pin was all there was (#431).
+  const written = changed.filter((f) => f.action !== "pinned");
   for (const f of changed) rt.out(outcomeLine(f));
   if (editor?.action === "skipped")
     rt.out(`\nAdd this to ${editor.path} yourself:\n${editor.snippet}`);
@@ -157,7 +221,7 @@ export function schemas(args: SchemasArgs, rt: CommandRuntime): number {
     );
   else
     rt.out(
-      `factory schemas: ${changed.length === 0 ? "already up to date" : `${changed.filter((f) => f.action !== "skipped").length} written`} (${display}/${SCHEMA_DIR}/).\n`,
+      `factory schemas: ${written.length === 0 ? "already up to date" : `${written.filter((f) => f.action !== "skipped").length} written`} (${display}/${SCHEMA_DIR}/).\n`,
     );
   return ok ? 0 : 1;
 }

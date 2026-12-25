@@ -70,10 +70,21 @@ export function manifest(raw: unknown): Manifest {
 export const integrity = (m: Manifest) => digest(JSON.stringify(manifest(m)));
 export function readLock(root: string, required = true): Lock {
   const file = join(root, "factory.lock");
-  if (stat(root)) regular(root);
+  // An absent lock pins nothing: a caller asking only for pins may look at a workspace root
+  // the strict checks would refuse, like one reached through a symlink. With a lock present,
+  // the root must be a regular directory, as the pack commands already demand.
   if (!required && !stat(file)) return { lockVersion: 1, packs: [] };
+  regular(root);
   regular(file);
-  const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
+  // Only a parse failure means the lock's content is malformed; a read error (EACCES, say)
+  // keeps its own message.
+  const text = readFileSync(file, "utf8");
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error("Invalid factory.lock");
+  }
   if (!record(raw) || raw.lockVersion !== 1 || !Array.isArray(raw.packs))
     throw new Error("Invalid factory.lock");
   const names = new Set<string>();
@@ -123,6 +134,20 @@ export function checkPins(root: string, packs: LockedPack[], allowMissing = fals
     }
 }
 export const verifyPinsIfPresent = (root: string) => checkPins(root, readLock(root, false).packs);
+
+/**
+ * The `.factory/`-relative paths a pack pins: the files `factory pack verify` and
+ * `factory apply` guard by digest, so no other command may modify them. An absent lock
+ * pins nothing; a malformed one throws, before any caller touches a file. A caller
+ * matches a file case-insensitively only where the filesystem itself does — otherwise
+ * a differently-cased name is another file.
+ */
+export function pinnedPaths(root: string): Set<string> {
+  const pinned = new Set<string>();
+  for (const pack of readLock(root, false).packs)
+    for (const file of pack.files) pinned.add(file.path);
+  return pinned;
+}
 export const verifyPacks = (repo: string) =>
   attempt(() => {
     const root = join(repo, ".factory"),
