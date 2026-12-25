@@ -33,6 +33,10 @@ export type VoiceState = { status: VoiceStatus; partial: string; error?: string 
 export const UNAVAILABLE_MESSAGE =
   "Dictation isn’t available in this build. Use the microphone key on your keyboard.";
 
+/** Whether to show the dictate button at all. Without an engine it could only report an error. */
+export const offersDictation = (adapters: readonly VoiceCaptureAdapter[]): boolean =>
+  adapters.length > 0;
+
 /** Appends dictated text to what is already typed. */
 export function insertTranscript(draft: string, transcript: string): string {
   const text = transcript.trim();

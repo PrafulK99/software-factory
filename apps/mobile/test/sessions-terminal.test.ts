@@ -24,6 +24,7 @@ import {
 import {
   createVoiceController,
   insertTranscript,
+  offersDictation,
   type VoiceCaptureAdapter,
   type VoiceCaptureEvents,
 } from "../src/voice/controller.ts";
@@ -500,6 +501,11 @@ describe("voice dictation", () => {
     };
     return { adapter, cancel, events: () => events as VoiceCaptureEvents };
   }
+
+  it("is offered only when the build has a speech engine", () => {
+    expect(offersDictation([])).toBe(false);
+    expect(offersDictation([engine().adapter])).toBe(true);
+  });
 
   it("moves through permission, listening and transcribing into the composer", async () => {
     const speech = engine();
