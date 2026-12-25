@@ -7,7 +7,7 @@ import fc from "fast-check";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { DecideInput, RunAction } from "../src/data/client.ts";
+import type { DecideInput, FactoryClient, RunAction } from "../src/data/client.ts";
 import { FactoryProvider } from "../src/data/react.tsx";
 import type { FleetDispatchPlan, FleetVariantPlan } from "../src/fleet/index.ts";
 import { soloViewer } from "../src/model/access.ts";
@@ -93,15 +93,16 @@ import {
   runs,
 } from "../src/workspace/terminal-screen.ts";
 import {
+  AgentsTool,
   agentGuide,
   connectorStatuses,
   contractRun,
   designTarget,
   launchFleet,
   PaneTree,
-  parseFailover,
   pastedElement,
   quickOpenGroups,
+  StudioTool,
   searchTranscripts,
   sendDesignPrompt,
   sessionHit,
@@ -1041,7 +1042,7 @@ describe("the tools beside the panes", () => {
       "Preview",
       "Agents",
       "Session Vault",
-      "Skills &amp; hooks",
+      "Guides &amp; connectors",
     ])
       expect(html).toContain(label);
     expect(html.match(/aria-pressed="true"/g)).toHaveLength(1);
@@ -1294,16 +1295,41 @@ describe("launching a fleet from the workspace", () => {
     expect(await launch(plan([local]), closed)).toContain("Allow Direct Local");
     expect(asked).toEqual([]);
   });
+});
 
-  it("reads back only accounts it can use", () => {
-    const profile = { id: "a", label: "Main", provider: "anthropic", priority: 1, enabled: true };
-    const text = JSON.stringify({
-      profiles: [profile, null, { id: 1 }],
-      policy: { enabled: false },
-    });
-    expect(parseFailover(text)).toMatchObject({ profiles: [profile], policy: { enabled: false } });
-    for (const bad of [null, "", "{", "null", "[]"])
-      expect(parseFailover(bad).profiles).toEqual([]);
+describe("workspace panes with nothing behind them", () => {
+  const nothing = () => {};
+
+  it("doesn't offer account failover, which nothing carries out", () => {
+    const html = renderToStaticMarkup(
+      createElement(AgentsTool, {
+        runs: [],
+        sessions: [],
+        selected: undefined,
+        onOpenRun: nothing,
+        onOpenSession: nothing,
+        onCompare: nothing,
+        onLaunch: nothing,
+        onClose: nothing,
+      }),
+    );
+    expect(html).toContain("Active runs");
+    expect(html.toLowerCase()).not.toContain("failover");
+  });
+
+  it("shows agent guides and connectors, not the skills, hooks and plugins nobody reads", () => {
+    const html = renderToStaticMarkup(
+      createElement(StudioTool, {
+        client: {} as FactoryClient,
+        onConnect: nothing,
+        onClose: nothing,
+      }),
+    );
+    expect(html).toContain("AGENTS.md &amp; Agents");
+    expect(html).toContain("Connectors");
+    expect(html.replace(/<style.*?<\/style>/gs, "").replace(/<[^>]+>/g, " ")).not.toMatch(
+      /skills|hooks|plugin/i,
+    );
   });
 });
 

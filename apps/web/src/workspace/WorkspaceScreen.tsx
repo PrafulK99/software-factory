@@ -37,12 +37,8 @@ import { toast } from "../components/ui/toaster.tsx";
 import type { FactoryClient } from "../data/client.ts";
 import { useFactory, useRun, useRuns } from "../data/react.tsx";
 import {
-  AccountFailoverPanel,
-  type AccountFailoverPolicy,
-  type AccountProfile,
   CoordinatorDagView,
   type CoordinatorTreeNode,
-  DEFAULT_ACCOUNT_FAILOVER_POLICY,
   type FleetDispatchPlan,
   FleetLauncherModal,
   type FleetVariantPlan,
@@ -877,9 +873,9 @@ type Tool = "preview" | "fleet" | "vault" | "studio";
 
 const TOOLS: readonly { id: Tool; label: string; title: string }[] = [
   { id: "preview", label: "Preview", title: "Preview an app and comment on it in Design Mode" },
-  { id: "fleet", label: "Agents", title: "Coordinators, their agents and account failover" },
+  { id: "fleet", label: "Agents", title: "Coordinators and their agents" },
   { id: "vault", label: "Session Vault", title: "Search runs, terminals and context (⌘⇧F)" },
-  { id: "studio", label: "Skills & hooks", title: "Skills, hooks, plugins and connectors" },
+  { id: "studio", label: "Guides & connectors", title: "Agent guides and connectors" },
 ];
 
 /** The toolbar's buttons for what opens beside the panes. A second press closes it. */
@@ -1360,7 +1356,7 @@ export function contractRun(run: RunSummary): ContractRunSummary {
 
 const DAY_MS = 86_400_000;
 
-function AgentsTool({
+export function AgentsTool({
   runs,
   sessions,
   selected,
@@ -1407,70 +1403,7 @@ function AgentsTool({
         }}
         onOpenLauncher={onLaunch}
       />
-      <Failover />
     </ToolPane>
-  );
-}
-
-const FAILOVER_STORE = "agentrail.workspace.failover";
-type Failovers = { profiles: AccountProfile[]; policy: AccountFailoverPolicy };
-
-/** The accounts a person listed. What can't be read is dropped. */
-export function parseFailover(text: string | null): Failovers {
-  let value: { profiles?: unknown; policy?: Partial<AccountFailoverPolicy> } = {};
-  try {
-    value = JSON.parse(text ?? "{}") ?? {};
-  } catch {
-    // Start again
-  }
-  const isProfile = (p: AccountProfile | null) =>
-    typeof p?.id === "string" &&
-    typeof p.label === "string" &&
-    typeof p.provider === "string" &&
-    typeof p.priority === "number" &&
-    typeof p.enabled === "boolean";
-  const { enabled, defaultCooldownMs } = value.policy ?? {};
-  return {
-    profiles: Array.isArray(value.profiles) ? value.profiles.filter(isProfile) : [],
-    policy: {
-      ...DEFAULT_ACCOUNT_FAILOVER_POLICY,
-      ...(typeof enabled === "boolean" ? { enabled } : {}),
-      ...(typeof defaultCooldownMs === "number" && defaultCooldownMs > 0
-        ? { defaultCooldownMs }
-        : {}),
-    },
-  };
-}
-
-function Failover() {
-  const [state, setState] = useState(() => {
-    try {
-      return parseFailover(localStorage.getItem(FAILOVER_STORE));
-    } catch {
-      return parseFailover(null);
-    }
-  });
-  const change = (next: Partial<Failovers>) =>
-    setState((old) => {
-      const all = { ...old, ...next };
-      try {
-        localStorage.setItem(FAILOVER_STORE, JSON.stringify(all));
-      } catch {
-        // It lasts until the page closes
-      }
-      return all;
-    });
-  return (
-    <>
-      <p className="ws-tool__note sf-muted">
-        A draft kept in this browser. Nothing switches accounts by itself yet.
-      </p>
-      <AccountFailoverPanel
-        {...state}
-        onProfilesChange={(profiles) => change({ profiles })}
-        onPolicyChange={(policy) => change({ policy })}
-      />
-    </>
   );
 }
 
@@ -1650,7 +1583,7 @@ export function connectorStatuses(
   });
 }
 
-function StudioTool({
+export function StudioTool({
   client,
   onConnect,
   onClose,
@@ -1660,7 +1593,6 @@ function StudioTool({
   onClose: () => void;
 }) {
   const [guides, setGuides] = useState<SkillEntry[]>([]);
-  const [hooks, setHooks] = useState(false);
   const [connectors, setConnectors] = useState<Partial<ConnectorStatusView>[]>([]);
   const [problem, setProblem] = useState<string>();
   useEffect(() => {
@@ -1670,7 +1602,6 @@ function StudioTool({
       const tree = await studio?.tree();
       if (gone || !studio || !tree) return;
       if (!tree.ok) return setProblem(tree.error);
-      setHooks(tree.value.entries.some((e) => e.path === "worktree.yaml"));
       const agents = tree.value.entries
         .filter((e) => e.category === "agents" && e.format === "markdown")
         .slice(0, MAX_GUIDES);
@@ -1692,31 +1623,19 @@ function StudioTool({
     };
   }, [client]);
   return (
-    <ToolPane title="Skills, hooks and plugins" onClose={onClose}>
+    <ToolPane title="Agent guides and connectors" onClose={onClose}>
       {problem && (
         <p className="ws-problem" role="status">
           {problem}
         </p>
       )}
       <p className="ws-tool__note sf-muted">
-        This shows the agents in <code>.factory/agents/</code> and the factory's connections. Skills
-        and plugins aren't read from the repository yet.
-        {hooks && (
-          <>
-            {" "}
-            The Worktree Hooks tab can't read{" "}
-            <Link to="/config" className="ws-link">
-              .factory/worktree.yaml
-            </Link>{" "}
-            yet, and this repository has one.
-          </>
-        )}
+        This shows the agents in <code>.factory/agents/</code> and the factory's connections.
       </p>
       <SkillsHooksStudio
         key={guides.length}
         skills={guides}
-        hooks={[]}
-        plugins={[]}
+        skillsTab={false}
         connectors={connectors}
         defaultTab="guides"
         onConnectConnector={onConnect}
