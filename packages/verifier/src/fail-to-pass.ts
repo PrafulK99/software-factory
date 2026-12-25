@@ -88,19 +88,16 @@ async function runTests(
   if (group.framework === "jest") {
     await write(rev, reporter, encode.encode(jestReporter(posix.relative(group.cwd, report))));
   }
-  const launcher = [
-    "/bin/sh",
-    "-c",
-    `export PATH="${binPath(group.cwd)}:$PATH"; exec "$@"`,
-    "verifier",
-  ];
+  // Runs from the checkout root and changes to the test directory itself (see LAUNCHER).
+  const javascript = group.framework !== "go" && group.framework !== "pytest";
+  const launcher = ["/bin/sh", "-c", LAUNCHER, "verifier", javascript ? "js" : "", group.cwd];
   const argv = [...launcher, ...testCommand(group, report, reporter)];
-  const reproduce = `cd ${shellQuote(group.cwd)} && ${[...launcher, ...testCommand(group)].map(shellQuote).join(" ")}`;
+  const reproduce = [...launcher, ...testCommand(group)].map(shellQuote).join(" ");
   const result = await workspace.exec(
     rev,
     {
       argv,
-      cwd: group.cwd,
+      cwd: ".",
       timeoutMs: ctx.gate.timeoutMs,
     },
     signal,
@@ -155,17 +152,25 @@ async function runTests(
   return { tests, buildFailures, code: result.code, reproduce };
 }
 
-// npm and Bun workspaces install tools such as vitest in the repository root's node_modules, so
-// search node_modules/.bin from the test directory up to the checkout root, nearest first, as
-// `npm run` does. `cwd` is relative to the checkout root, so this never leaves the checkout.
-function binPath(cwd: string) {
-  const parts = posix.normalize(cwd).split("/");
-  const depth = parts.includes("..") ? 0 : parts.filter((part) => part && part !== ".").length;
-  return Array.from(
-    { length: depth + 1 },
-    (_, up) => `$PWD${"/..".repeat(up)}/node_modules/.bin`,
-  ).join(":");
-}
+// Started from the checkout root with "$1" set to "js" for a JavaScript runner and "$2" set to
+// the test directory, relative to the root. npm and Bun workspaces install tools such as vitest
+// in the repository root's node_modules, so a JavaScript runner is looked up in node_modules/.bin
+// of the test directory and each parent up to the checkout root, nearest first, as `npm run`
+// does. Candidates are built from the checkout root and only existing directories are added, so
+// a symlinked directory can't move the search above the root and PATH stays short. Go and pytest
+// keep the image's PATH. The launcher refuses a test directory that resolves outside the root.
+const LAUNCHER = `root=$(pwd -P) || exit 126
+js=$1 dir=$2 cur=$2 bins=
+shift 2
+while [ "$js" = js ]; do
+  if [ -d "$root/$cur/node_modules/.bin" ]; then bins="\${bins:+$bins:}$root/$cur/node_modules/.bin"; fi
+  [ "$cur" = . ] && break
+  case $cur in */*) cur=\${cur%/*} ;; *) cur=. ;; esac
+done
+if [ -n "$bins" ]; then PATH="$bins:$PATH"; export PATH; fi
+cd -- "$dir" || exit 126
+case $(pwd -P) in "$root" | "$root"/*) ;; *) echo "verifier: $dir is outside the checkout" >&2; exit 126 ;; esac
+exec "$@"`;
 
 function reportPath(path: string, cwd: string) {
   return posix.normalize(posix.isAbsolute(path) ? path : posix.join(cwd, path));
