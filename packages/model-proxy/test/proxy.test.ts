@@ -458,6 +458,140 @@ describe("streaming", () => {
     expect(upstream.closedEarly).toBe(1);
     expect(records.at(-1)?.outcome).toBe("client_closed");
   });
+
+  it("settles usage from a CR-only multiline stream that ends without a blank line", async () => {
+    const body = 'data: {"usage":\rdata: {"prompt_tokens": 20,\rdata: "completion_tokens": 4}}';
+    upstream.respond((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(body);
+    });
+    const token = await registry.issue(grant());
+    const res = await fetch(`${proxy.url}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: "gpt-test", stream: true, max_completion_tokens: 50 }),
+    });
+    expect(await res.text()).toBe(body);
+    expect(records.at(-1)?.usage).toEqual({ inputTokens: 20, outputTokens: 4, cacheTokens: 0 });
+    expect(registry.summary("run-1")?.tokens).toBe(24);
+  });
+
+  it("cuts the stream when trailing usage flushed at the end passes the budget", async () => {
+    const body = 'data: {"usage":\ndata: {"prompt_tokens": 20,\ndata: "completion_tokens": 400}}';
+    upstream.respond((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(body);
+    });
+    const token = await registry.issue(grant({ budget: { maxTokens: 300 } }));
+    const res = await fetch(`${proxy.url}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: "gpt-test", stream: true, max_completion_tokens: 50 }),
+    });
+    const text = await res.text();
+    expect(text.startsWith(`${body}\n\n`)).toBe(true);
+    const injected = text.slice(body.length + 2);
+    expect(injected.startsWith("event: error\ndata: ")).toBe(true);
+    expect(injected.endsWith("\n\n")).toBe(true);
+    const payload = JSON.parse(injected.slice("event: error\ndata: ".length, -2)) as {
+      error: { type: string };
+    };
+    expect(payload.error.type).toBe("budget_exceeded");
+    expect(records.at(-1)?.outcome).toBe("cut_budget");
+    expect(records.at(-1)?.usage).toEqual({ inputTokens: 20, outputTokens: 400, cacheTokens: 0 });
+  });
+
+  it("cuts a stream at the end when another request settled past the budget meanwhile", async () => {
+    const finishers: Array<() => void> = [];
+    upstream.respond(
+      (_req, res) =>
+        new Promise<void>((resolve) => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write('data: {"choices":[]}\n\n');
+          finishers.push(() => {
+            res.end('data: {"usage":\ndata: {"prompt_tokens": 100, "completion_tokens": 100}}');
+            resolve();
+          });
+        }),
+    );
+    const token = await registry.issue(grant({ budget: { maxTokens: 300 } }));
+    const call = () =>
+      fetch(`${proxy.url}/openai/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ model: "gpt-test", stream: true, max_completion_tokens: 50 }),
+      });
+    const first = await call();
+    for (let i = 0; i < 100 && finishers.length < 1; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const second = await call();
+    for (let i = 0; i < 100 && finishers.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(finishers).toHaveLength(2);
+    finishers[0]?.();
+    const firstText = await first.text();
+    expect(firstText).not.toContain("budget_exceeded");
+    expect(records.at(-1)?.outcome).toBe("ok");
+    finishers[1]?.();
+    const secondText = await second.text();
+    expect(secondText).toContain("\n\nevent: error\ndata: ");
+    expect(records.map((r) => r.outcome)).toEqual(["ok", "cut_budget"]);
+  });
+
+  it("keeps enforcing the stage cap on an open stream after its lease is revoked", async () => {
+    let finishUpstream = () => {};
+    let markStarted = () => {};
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    upstream.respond(
+      (_req, res) =>
+        new Promise<void>((resolve) => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write('data: {"choices":[]}\n\n');
+          markStarted();
+          finishUpstream = () => {
+            res.end('data: {"usage": {"prompt_tokens": 100, "completion_tokens": 100}}');
+            resolve();
+          };
+        }),
+    );
+    const leaseId = "run-1:implement:1:g1e1";
+    const leaseTokenId = `mt:${leaseId}`;
+    const token = await registry.issueLease({
+      id: leaseTokenId,
+      leaseId,
+      runId: "run-1",
+      providers: ["openai"],
+      models: ["gpt-test"],
+      budget: { maxTokens: 1000 },
+      stageMaxTokens: 150,
+      expiresAt: clock + 60_000,
+      cap: clock + 120_000,
+    });
+    const res = await fetch(`${proxy.url}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: "gpt-test", stream: true, max_completion_tokens: 50 }),
+    });
+    await started;
+    expect(registry.revokeLease(leaseTokenId)).toBe(true);
+    finishUpstream();
+    const text = await res.text();
+    const marker = "\n\nevent: error\ndata: ";
+    const idx = text.indexOf(marker);
+    expect(idx).toBeGreaterThan(-1);
+    const injected = text.slice(idx + marker.length);
+    expect(injected.endsWith("\n\n")).toBe(true);
+    const payload = JSON.parse(injected.slice(0, -2)) as {
+      error: { type: string; message: string };
+    };
+    expect(payload.error.type).toBe("budget_exceeded");
+    expect(payload.error.message).toBe("stage token budget used up");
+    expect(records.at(-1)?.outcome).toBe("cut_budget");
+  });
 });
 
 describe("usage log and budget", () => {

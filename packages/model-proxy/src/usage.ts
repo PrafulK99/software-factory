@@ -123,26 +123,74 @@ export class SseUsageTracker {
   final = false;
   #provider: Provider;
   #decoder = new TextDecoder();
-  #buffer = "";
+  #line = "";
+  #afterCr = false;
+  #dataLines: string[] = [];
+  #lineHasContent = false;
+  #ended = false;
 
   constructor(provider: Provider) {
     this.#provider = provider;
   }
 
   push(chunk: Uint8Array): void {
-    this.#buffer += this.#decoder.decode(chunk, { stream: true });
-    let idx = this.#buffer.indexOf("\n");
-    while (idx !== -1) {
-      const line = this.#buffer.slice(0, idx).replace(/\r$/, "");
-      this.#buffer = this.#buffer.slice(idx + 1);
-      this.#line(line);
-      idx = this.#buffer.indexOf("\n");
+    if (this.#ended) return;
+    this.#scan(this.#decoder.decode(chunk, { stream: true }));
+  }
+
+  end(): void {
+    if (this.#ended) return;
+    this.#ended = true;
+    this.#scan(this.#decoder.decode());
+    if (!this.#afterCr && this.#lineHasContent) this.#endLine();
+    this.#afterCr = false;
+    this.#dispatchEvent();
+  }
+
+  #scan(text: string): void {
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i] as string;
+      if (this.#afterCr) {
+        this.#afterCr = false;
+        if (ch === "\n") continue;
+      }
+      if (ch === "\n" || ch === "\r") {
+        this.#endLine();
+        this.#afterCr = ch === "\r";
+      } else {
+        this.#lineHasContent = true;
+        this.#line += ch;
+      }
     }
   }
 
-  #line(line: string): void {
-    if (!line.startsWith("data:")) return;
-    const data = line.slice(5).trim();
+  #endLine(): void {
+    const line = this.#line;
+    const hadContent = this.#lineHasContent;
+    this.#line = "";
+    this.#lineHasContent = false;
+    if (!hadContent) {
+      this.#dispatchEvent();
+      return;
+    }
+    if (line.startsWith(":")) return;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    if (field !== "data") return;
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    this.#dataLines.push(value);
+    this.#readData(value);
+  }
+
+  #dispatchEvent(): void {
+    const lines = this.#dataLines;
+    this.#dataLines = [];
+    if (lines.length > 1) this.#readData(lines.join("\n"));
+  }
+
+  #readData(data: string): void {
+    data = data.trim();
     if (data === "" || data === "[DONE]") return;
     try {
       const event: unknown = JSON.parse(data);

@@ -721,56 +721,73 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     // Streaming: pass bytes through untouched, watching usage on the side.
     const tracker = new SseUsageTracker(provider);
     const reader = res.body.getReader();
-    const settledBefore = opts.registry.settledTokens(runId);
     const limit = opts.registry.maxTokens(runId);
-    const stageLimit =
-      reservation?.stageLeaseId === undefined
+    const stageLeaseId = reservation?.stageLeaseId;
+    let lastStageLimit =
+      stageLeaseId === undefined
         ? undefined
-        : opts.registry.stageTokensRemaining(runId, reservation.stageLeaseId);
-    const settledUsdBefore = opts.registry.settledUsd(runId);
+        : opts.registry.stageTokensRemaining(runId, stageLeaseId);
     const usdLimit = opts.registry.maxUsd(runId);
     const streamPrice = model ? opts.registry.priceOf(model, provider) : undefined;
+    const cutIfOverBudget = (
+      controller: ReadableStreamDefaultController<Uint8Array>,
+      abortUpstream: boolean,
+    ): boolean => {
+      const tokens = totalTokens(tracker.usage);
+      const overTokens = opts.registry.settledTokens(runId) + tokens > limit;
+      const currentStageLimit =
+        stageLeaseId === undefined
+          ? undefined
+          : opts.registry.stageTokensRemaining(runId, stageLeaseId);
+      if (currentStageLimit !== undefined) lastStageLimit = currentStageLimit;
+      const stageLimit = currentStageLimit ?? lastStageLimit;
+      const overStage = stageLimit !== undefined && tokens > stageLimit;
+      const overUsd =
+        usdLimit !== undefined &&
+        streamPrice !== undefined &&
+        opts.registry.settledUsd(runId) + usageCostUsd(streamPrice, tracker.usage) > usdLimit;
+      if (!(overTokens || overStage || overUsd)) return false;
+      const msg = `\n\nevent: error\ndata: ${JSON.stringify({
+        type: "error",
+        error: {
+          type: "budget_exceeded",
+          message:
+            !overTokens && overStage && !overUsd
+              ? "stage token budget used up"
+              : "run budget used up",
+        },
+      })}\n\n`;
+      controller.enqueue(new TextEncoder().encode(msg));
+      if (abortUpstream) abort.abort();
+      tracker.end();
+      finish(res.status, "cut_budget", true, tracker.usage, tracker.final);
+      controller.close();
+      return true;
+    };
+
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
           const { done, value } = await reader.read();
           if (done) {
+            tracker.end();
+            if (cutIfOverBudget(controller, false)) return;
             finish(res.status, "ok", true, tracker.usage, tracker.final);
             controller.close();
             return;
           }
           tracker.push(value);
           controller.enqueue(value);
-          const tokens = totalTokens(tracker.usage);
-          const overTokens = settledBefore + tokens > limit;
-          const overStage = stageLimit !== undefined && tokens > stageLimit;
-          const overUsd =
-            usdLimit !== undefined &&
-            streamPrice !== undefined &&
-            settledUsdBefore + usageCostUsd(streamPrice, tracker.usage) > usdLimit;
-          if (overTokens || overStage || overUsd) {
-            const msg = `event: error\ndata: ${JSON.stringify({
-              type: "error",
-              error: {
-                type: "budget_exceeded",
-                message:
-                  !overTokens && overStage && !overUsd
-                    ? "stage token budget used up"
-                    : "run budget used up",
-              },
-            })}\n\n`;
-            controller.enqueue(new TextEncoder().encode(msg));
-            abort.abort();
-            finish(res.status, "cut_budget", true, tracker.usage, tracker.final);
-            controller.close();
-          }
+          cutIfOverBudget(controller, true);
         } catch (err) {
+          tracker.end();
           finish(res.status, "upstream_error", true, tracker.usage, tracker.final);
           controller.error(err);
         }
       },
       cancel() {
         abort.abort();
+        tracker.end();
         finish(res.status, "client_closed", true, tracker.usage, tracker.final);
       },
     });
