@@ -50,6 +50,7 @@ import {
   type GitAuth,
   gitChangeSource,
   type JudgeAccess,
+  judgeEvaluator,
   memoryEvidenceSink,
   ONE_RUN_PER_PULL_REQUEST,
   resolveVerifyPlan,
@@ -253,13 +254,55 @@ function agentrailAccess(rt: GateRuntime) {
   return { apiKey: rt.env.AGENTRAIL_API_KEY, ...(rt.fetch && { fetch: rt.fetch }) };
 }
 
-const FORGE_ONLY_GATES = new Set(["builtin.required_checks", "external_check", "llm_judge"]);
+const FORGE_ONLY_GATES = new Set(["builtin.required_checks", "external_check"]);
+
+const FINDINGS_SHOWN = 10;
+const FINDING_CHARS = 300;
+const SEVERITY_ORDER = ["high", "medium", "low", "info"];
+
+/** The judge's findings; `undefined` for other gates, whose summaries already say what is wrong. */
+function judgeFindings(row: EvidenceCard["gates"][number] | undefined) {
+  return row?.kind === "llm_judge" ? row.findings : undefined;
+}
+
+/**
+ * The most severe findings, one line each. A model wrote the text after reading an untrusted
+ * change, so control and format characters (terminal escapes, bidi overrides) are removed.
+ */
+function findingLines(row: EvidenceCard["gates"][number] | undefined): string {
+  const findings = judgeFindings(row) ?? [];
+  const clean = (s: string) =>
+    s
+      .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const lines = [...findings]
+    .sort((a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity))
+    .slice(0, FINDINGS_SHOWN)
+    .map((f) => {
+      const chars = [...clean(f.message)];
+      const message =
+        chars.length > FINDING_CHARS
+          ? `${chars.slice(0, FINDING_CHARS - 1).join("")}…`
+          : chars.join("");
+      const where = f.path ? `${clean(f.path)}${f.line ? `:${f.line}` : ""}: ` : "";
+      return `    [${f.severity}] ${where}${message}\n`;
+    });
+  const more = findings.length - lines.length;
+  if (more > 0) lines.push(`    … and ${more} more (--json lists them all)\n`);
+  return lines.join("");
+}
 
 async function runLocalGatePass(
   args: GateRunArgs,
   rt: GateRuntime,
   signal: AbortSignal,
 ): Promise<number> {
+  const judge = judgeFrom(rt.env);
+  if (typeof judge === "string") {
+    rt.err(`factory: ${judge}\n`);
+    return GATE_EXIT.usage;
+  }
   const root = await gitOutput(rt.cwd, ["rev-parse", "--show-toplevel"]);
   if (!root) {
     rt.err(`factory: ${rt.cwd} is not in a git repository\n`);
@@ -323,8 +366,9 @@ async function runLocalGatePass(
     return GATE_EXIT.usage;
   }
   const plan = resolved.plan;
-  const runnable = plan.gates.filter((g) => !FORGE_ONLY_GATES.has(g.spec.kind));
-  const skipped = plan.gates.filter((g) => FORGE_ONLY_GATES.has(g.spec.kind));
+  const skips = (kind: string) => FORGE_ONLY_GATES.has(kind) || (kind === "llm_judge" && !judge);
+  const runnable = plan.gates.filter((g) => !skips(g.spec.kind));
+  const skipped = plan.gates.filter((g) => skips(g.spec.kind));
   const evidence = memoryEvidenceSink();
   const runners = args.isolation === "local" ? allowDirect(config.runners) : config.runners;
   const passId = `local-${randomUUID()}`;
@@ -344,6 +388,7 @@ async function runLocalGatePass(
         createFailToPassEvaluator(),
         secretScanEvaluator,
         createAgentrailEvaluator(agentrailAccess(rt), passId),
+        ...(judge ? [judgeEvaluator(judge)] : []),
       ],
       verifier: buildVerifier({
         settings: {
@@ -389,6 +434,11 @@ async function runLocalGatePass(
             enforcement: r.enforcement,
             result: r.status === "done" ? r.result : "not_run",
             summary: r.status === "done" ? rows.get(r.gate)?.summary : r.reason.message,
+            // An empty list for a judge that ran and found nothing; left out for one that didn't run.
+            findings:
+              r.kind === "llm_judge" && r.status === "done"
+                ? (judgeFindings(rows.get(r.gate)) ?? [])
+                : undefined,
           })),
           ...skipped.map((g) => ({
             gate: g.name,
@@ -409,7 +459,7 @@ async function runLocalGatePass(
       const label = r.status === "done" ? r.result : "not_run";
       const summary = r.status === "done" ? rows.get(r.gate)?.summary : r.reason.message;
       rt.out(
-        `  ${label.padEnd(12)} ${r.gate} (${r.enforcement})${summary ? `: ${summary}` : ""}\n${url ? `    ${url}\n` : ""}`,
+        `  ${label.padEnd(12)} ${r.gate} (${r.enforcement})${summary ? `: ${summary}` : ""}\n${url ? `    ${url}\n` : ""}${findingLines(rows.get(r.gate))}`,
       );
     }
     for (const g of skipped) {

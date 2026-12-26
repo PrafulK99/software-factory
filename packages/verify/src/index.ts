@@ -23,6 +23,7 @@ export {
   celPassWhen,
   type DomainEvaluatorsInput,
   type JudgeAccess,
+  judgeEvaluator,
   ONE_RUN_PER_PULL_REQUEST,
   UNCONFIGURED_JUDGE,
   type VerifierSettings,

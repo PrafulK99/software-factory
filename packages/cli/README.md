@@ -411,7 +411,7 @@ To try agents without GitHub at all, use [`factory up --agents --local`](#factor
 | `--dev-unsafe-local-sandbox` | Development of the factory itself only. Agents run on this machine **without isolation**, as you, with your files and network. Without it, agents run only in Docker (through the egress gateway image) or SSH pools |
 | `--repo`, `--app`, `--github-token` | As for `--verify`. Repositories default to `filter.repos` of the issue intake sources; all must belong to the App installation's owner |
 
-Gates run in the 1a verifier (`@agentrail/verify`'s `createGatePassRunner`): the pushed change is read with local git, each `gate.*` event is recorded through the engine, waivers and resolutions in the run's log count, and a failed pass goes back to the agent as structured feedback. The pass is published as the "Factory gates" check run once the draft pull request exists. Blobs (plans, triage results, transcripts, gate evidence) live in `<state-dir>/evidence/`.
+Gates run in the 1a verifier (`@agentrail/verify`'s `createGatePassRunner`): the pushed change is read with local git, each `gate.*` event is recorded through the engine, waivers and resolutions in the run's log count, and a failed pass goes back to the agent as structured feedback. `llm_judge` gates use the same model proxy and keys as the agents ([which model](../../docs/agents-and-models.md#the-judges-model-in-factory-up---agents)). The pass is published as the "Factory gates" check run once the draft pull request exists. Blobs (plans, triage results, transcripts, gate evidence) live in `<state-dir>/evidence/`.
 
 ### `factory up --agents --local`
 

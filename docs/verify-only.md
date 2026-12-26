@@ -62,7 +62,8 @@ What it does (`runLocalGatePass` in [`packages/cli/src/gate.ts`](../packages/cli
 2. Loads `.factory/` as it is at the `--base` commit, with the same loader as `factory validate`, the way `--pr` mode does. A change can't weaken the gates it is checked against: edits to `.factory/` in the head or the working tree take effect once they are on the base branch, and the run prints a note when `.factory/` differs between the two commits. A base commit with a missing or invalid `.factory/` stops the run with exit code 2.
 3. Picks the workflow: `--workflow`, else the `workflow` of the first `github.pull_request` intake source, else `verify.pull-request`.
 4. Runs every gate that does not need GitHub or a model: `builtin.protected_paths`, `builtin.diff_limits`, `builtin.dedupe`, `builtin.changed_files_match_intent`, `policy`, `command` (tests, lint, type-check), `builtin.fail_to_pass` and `builtin.secret_scan`.
-5. Lists `builtin.required_checks`, `external_check` and `llm_judge` gates as `skipped` with the reason "requires a GitHub PR or judge model".
+5. Runs `llm_judge` gates when a judge is configured: set `FACTORY_JUDGE_PROXY_URL`, `FACTORY_JUDGE_PROXY_TOKEN` (a model-proxy run token, never a vendor key) and `FACTORY_JUDGE_CATALOG` (JSON: `[{"vendor":"openai","model":"gpt-6.2"}]`). Setting only some of them, or an invalid value, stops the run with exit code 2. The 10 most severe findings are printed under the gate; `--json` lists them all.
+6. Lists `builtin.required_checks` and `external_check` gates, and `llm_judge` gates when no judge is configured, as `skipped` with the reason "requires a GitHub PR or judge model".
 
 Local mode records nothing: there is no event store, no ledger entry and no check run.
 
@@ -78,7 +79,14 @@ factory gate run: 3f2a9c1..8be04d7 satisfied (verify.pull-request@1, docker)
   skipped      ai_review (advisory): requires a GitHub PR or judge model
 ```
 
-With `--json`, the same result is one JSON object: `{ ok, mode: "local", repo, workflow, isolation, baseSha, headSha, outcome, gates: [{ gate, kind, enforcement, result, summary }] }`.
+With a judge configured, the last line becomes:
+
+```text
+  fail         ai_review (advisory): judge: fail (confidence 0.95, 1 finding)
+    [high] src/cache.ts:42: The cache key leaves out the tenant, so one tenant can read another's data.
+```
+
+With `--json`, the same result is one JSON object: `{ ok, mode: "local", repo, workflow, isolation, baseSha, headSha, outcome, gates: [{ gate, kind, enforcement, result, summary }] }`. An `llm_judge` gate that ran also has `findings: [{ severity, message, path?, line? }]`.
 
 ## Pull-request mode: `factory gate run --pr`
 

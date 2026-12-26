@@ -198,7 +198,8 @@ export function buildEvaluators(input: {
   ];
 }
 
-function judgeEvaluator(judge: JudgeAccess): GateEvaluator {
+/** The `llm_judge` evaluator, with `pass_when` checked before the model is called. */
+export function judgeEvaluator(judge: JudgeAccess): GateEvaluator {
   const evaluator = createJudgeEvaluator({
     model: judge.model,
     catalog: judge.catalog,

@@ -19,7 +19,6 @@ import {
   runAgentAttempt,
 } from "@agentrail/agent-stage";
 import type { Limits } from "@agentrail/contracts";
-import type { CatalogEntry } from "@agentrail/judge";
 import type {
   AgentStageExecutor,
   AgentStageHooks,
@@ -27,14 +26,14 @@ import type {
   AgentStageRequest,
   CompiledWorkflow,
 } from "@agentrail/workflow";
-import { type RunTokens, workflowModels } from "./up-model-proxy.ts";
+import { type JudgeCatalog, type RunTokens, workflowModels } from "./up-model-proxy.ts";
 import type { AgentSandboxes } from "./up-sandboxes.ts";
 
 export type LaneExecutorOptions = {
   sandboxes: AgentSandboxes;
   /** The model proxy on loopback, or how to find it when an attempt starts. */
   modelProxyUrl: string | (() => string | undefined);
-  judgeCatalog?: readonly CatalogEntry[];
+  judgeCatalog?: JudgeCatalog;
   authorLogin?: string;
   /** Everything the executor needs that doesn't depend on the lane. */
   deps: Omit<AgentStageDeps, "sandboxes" | "modelProxyUrl" | "egress" | "harnesses">;

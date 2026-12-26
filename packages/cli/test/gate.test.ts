@@ -6,6 +6,8 @@
 import { execFile } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -638,6 +640,129 @@ spec:
       await gh.close();
     }
   });
+});
+
+describe("llm_judge in --base mode", () => {
+  const AI_REVIEW = `apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: verify.pull-request, domain: software, version: 1 }
+spec:
+  stages:
+    - { id: verify, kind: gate, gates: [protected_paths, ai_review] }
+  gates:
+    ai_review: { kind: llm_judge, rubric: rubrics/code.md, model: "openai/*", enforcement: advisory }
+`;
+  const findings = [
+    { severity: "low", message: "Rename this.", path: null, line: null },
+    ...Array.from({ length: 11 }, (_, i) => ({
+      severity: "medium",
+      message: `Medium ${i + 1}.`,
+      path: null,
+      line: null,
+    })),
+    {
+      severity: "high",
+      message: `Bad\u001b[2J\u202e\nkey ${"x".repeat(400)}`,
+      path: "README.md",
+      line: 1,
+    },
+  ];
+  let local: ReturnType<typeof tempRepo>;
+  let judgeBase: string;
+  let requests: { url: string | undefined; authorization: string | undefined }[];
+  let server: ReturnType<typeof createServer>;
+  let proxyUrl: string;
+  let answer: { verdict: string; confidence: number; findings: unknown[] };
+
+  beforeEach(async () => {
+    answer = { verdict: "fail", confidence: 0.9, findings };
+    local = tempRepo({ "package.json": '{"name":"demo","scripts":{"test":"exit 0"}}' });
+    local.init();
+    expect(run(["init", "--verify-only", "--no-editor"], { cwd: local.dir }).code).toBe(0);
+    local.write({
+      ".factory/workflows/verify.pull-request.yaml": AI_REVIEW,
+      ".factory/rubrics/code.md": "Is the change correct?\n",
+    });
+    judgeBase = local.commit();
+    local.write({ "README.md": "change\n" });
+    local.commit();
+    requests = [];
+    // Stands in for the model proxy; no model is called.
+    server = createServer((req, res) => {
+      requests.push({ url: req.url, authorization: req.headers.authorization });
+      const content = JSON.stringify(answer);
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      );
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    proxyUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterEach(async () => {
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+    local.dispose();
+  });
+
+  const gate = async (env: GateRuntime["env"], ...more: string[]) => {
+    const io = runtime("", { cwd: local.dir, env });
+    const parsed = parseGateArgs(["run", "--base", judgeBase, "--isolation", "local", ...more]);
+    if (parsed === "help" || !parsed.ok) throw new Error("bad test args");
+    return { code: await gateRun(parsed.args, io.rt), io };
+  };
+
+  it("skips the judge when none is configured", async () => {
+    const { code, io } = await gate({});
+    expect(code).toBe(GATE_EXIT.satisfied);
+    expect(io.text()).toMatch(/skipped\s+ai_review \(advisory\): requires a GitHub PR or judge/);
+    expect(requests).toEqual([]);
+  }, 30_000);
+
+  it("refuses a partly configured judge", async () => {
+    const { code, io } = await gate({ FACTORY_JUDGE_PROXY_URL: proxyUrl });
+    expect(code).toBe(GATE_EXIT.usage);
+    expect(io.errors()).toContain("FACTORY_JUDGE_PROXY_TOKEN");
+    expect(requests).toEqual([]);
+  }, 30_000);
+
+  it("runs a configured judge and prints its most severe findings, cleaned and capped", async () => {
+    const { code, io } = await gate(judgeEnv(proxyUrl));
+    expect(code).toBe(GATE_EXIT.satisfied);
+    expect(requests).toEqual([
+      { url: "/openai/v1/chat/completions", authorization: "Bearer test-token-judge" },
+    ]);
+    expect(io.text()).toMatch(/fail\s+ai_review \(advisory\): judge: fail .*13 findings/);
+    const shown = io.text().split("\n    ").slice(1);
+    expect(shown).toHaveLength(11);
+    expect(shown[0]).toMatch(/^\[high\] README\.md:1: Bad \[2J key x+…$/);
+    expect(shown[9]).toBe("[medium] Medium 9.");
+    expect(shown[10]).toBe("… and 3 more (--json lists them all)\n");
+  }, 30_000);
+
+  it("lists every finding in --json", async () => {
+    const { io } = await gate(judgeEnv(proxyUrl), "--json");
+    const gates: { gate: string; result: string; findings?: unknown[] }[] = JSON.parse(
+      io.text(),
+    ).gates;
+    expect(gates.find((g) => g.gate === "ai_review")).toMatchObject({ result: "fail" });
+    expect(gates.find((g) => g.gate === "ai_review")?.findings).toHaveLength(13);
+    expect(gates.find((g) => g.gate === "protected_paths")).not.toHaveProperty("findings");
+  }, 30_000);
+
+  it("lists no findings in --json as an empty list, and none for a judge that didn't run", async () => {
+    answer = { verdict: "pass", confidence: 0.9, findings: [] };
+    const review = async (env: GateRuntime["env"]) => {
+      const { io } = await gate(env, "--json");
+      const { gates } = JSON.parse(io.text()) as { gates: { gate: string }[] };
+      return gates.find((g) => g.gate === "ai_review");
+    };
+    expect(await review(judgeEnv(proxyUrl))).toMatchObject({ result: "pass", findings: [] });
+    expect(await review({})).not.toHaveProperty("findings");
+  }, 60_000);
 });
 
 describe("gate run mode-specific flags", () => {

@@ -107,6 +107,7 @@ import { coordinatorFilteredDomain } from "./up-filtered.ts";
 import { forgeEffectors, forgeGitAuth, forgeRepoResolver } from "./up-forge.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
 import { repoResolver, resolverInputs } from "./up-github.ts";
+import { embeddedJudge, embeddedJudgeCatalog, judgeSpend } from "./up-judge.ts";
 import { wireLocalEffectors } from "./up-local-agents.ts";
 import { openLocalGit } from "./up-local-git.ts";
 import { localMcpHook, remoteMcpAccess, wireMcp } from "./up-mcp.ts";
@@ -259,10 +260,15 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     log: warn,
     ...(prices ? { prices } : {}),
     // A run active before a restart keeps only what is left of its caps: the engine's log
-    // remembers its spend, so the proxy's ceiling doesn't start over at the full limit.
+    // remembers its spend, so the proxy's ceiling doesn't start over at the full limit. The
+    // embedded judge's is in the gate results, not in `usage`; another judge spends elsewhere.
     async spentBy(runId) {
       const view = await engine.view(runId);
-      return view ? spendOf(view.usage) : undefined;
+      if (!view) return undefined;
+      const agents = spendOf(view.usage);
+      if (!ownJudge) return agents;
+      const judged = judgeSpend(await runEvents(source, runId), prices);
+      return { usd: agents.usd + judged.usd, tokens: agents.tokens + judged.tokens };
     },
     ...(rt.modelFetch ? { fetch: rt.modelFetch } : {}),
     // A lease's token works only while its lease is live in this store (ADR-0018).
@@ -555,8 +561,20 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     );
 
   // 8. Gate passes, agent stages, the scheduler, the coordinator.
+  // A judge the settings name wins; one they name wrongly is reported, never replaced. With none,
+  // the judge goes through this coordinator's own model proxy, if that has a key it can use.
   const judge = rt.judge ?? judgeFrom(env);
   if (typeof judge === "string") warn(`${judge}; gate passes run without the judge`);
+  const ownJudge =
+    judge === undefined && modelProxy.providers.some((p) => p === "anthropic" || p === "openai")
+      ? { runConfig, judgeCatalog: embeddedJudgeCatalog(modelProxy), authorLogin: bot.login }
+      : undefined;
+  const evaluators = buildEvaluators({
+    github,
+    ...(judge && typeof judge !== "string" ? { judge } : {}),
+    // The domain packs' gates (#384), for every complete port supplied.
+    ...(domains.evaluators && { domains: domains.evaluators }),
+  });
   const gates = createGatePassRunner({
     agentrail: { apiKey: env.AGENTRAIL_API_KEY, launchDir: join(input.stateDir, "agentrail") },
     changes,
@@ -578,18 +596,19 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     runEvents: (runId) => runEvents(source, runId),
     record: (runId, facts) => engine.recordGateEvents(runId, facts),
     blobs,
-    evaluators: buildEvaluators({
-      github,
-      ...(judge && typeof judge !== "string" ? { judge } : {}),
-      // The domain packs' gates (#384), for every complete port supplied.
-      ...(domains.evaluators && { domains: domains.evaluators }),
-    }),
+    evaluators: ownJudge
+      ? (runId) =>
+          evaluators.map((e) =>
+            e.kinds.includes("llm_judge") ? embeddedJudge(modelProxy, ownJudge, runId) : e,
+          )
+      : evaluators,
     verifier: rt.verifier ?? { isolation: "docker", ...(gitAuth && { gitAuth }) },
     ...(checks && { checks }),
     now,
     onWarning: warn,
   });
-  const judgeCatalog = judge && typeof judge !== "string" ? judge.catalog : [];
+  const judgeCatalog =
+    ownJudge?.judgeCatalog ?? (judge && typeof judge !== "string" ? judge.catalog : []);
   async function runConfig(runId: string) {
     const view = await engine.view(runId);
     // What run.created recorded; a run from before Wave 8 reads its pinned configuration.

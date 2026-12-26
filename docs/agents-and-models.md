@@ -108,6 +108,20 @@ The schema (`common.schema.json#/$defs/ModelSelector`) requires `<vendor>/<model
 
 Concrete models are needed for actual agent stages. Wildcards such as `openai/*` are accepted by the selector schema where a pattern is useful, for example an LLM judge.
 
+### The judge's model in `factory up --agents`
+
+`llm_judge` gates run through the coordinator's own model proxy, with no setting beyond an `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. The judge uses, among the vendors with a key, the first of these that the gate's `model:` matches:
+
+1. an exact model in the `--prices` table (wildcard entries are skipped);
+2. the vendor's built-in default: `anthropic/claude-sonnet-5-5` or `openai/gpt-6.2`;
+3. the model the gate names, when it has no wildcard. Such a gate uses that model only.
+
+A gate that names no model prefers a vendor the workflow's agents don't use. A judgement's tokens count toward the run's caps. When nothing matches, the gate records an `error` that says which vendors have a key.
+
+If `OPENAI_UPSTREAM_URL` points at another service, name one of its models in the gate (`model: "openai/<its model id>"`), since the built-in default is OpenAI's.
+
+To use another proxy, set `FACTORY_JUDGE_PROXY_URL`, `FACTORY_JUDGE_PROXY_TOKEN` and `FACTORY_JUDGE_CATALOG` (JSON: `[{"vendor":"openai","model":"gpt-6.2"}]`); they replace the coordinator's own. If they are incomplete or invalid, `factory up` prints a warning and gate passes run without a judge.
+
 ### Which provider route a harness uses
 
 `harnessModelProvider` in `packages/agent-stage/src/harnesses.ts` maps a harness and selector to the model proxy's provider route:

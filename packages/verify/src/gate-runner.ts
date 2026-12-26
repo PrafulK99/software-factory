@@ -83,8 +83,8 @@ export type GatePassRunnerDeps = {
   /** Gate feedback is stored here; so is gate evidence unless `evidence` is given. */
   blobs: BlobStore;
   evidence?: EvidenceSink;
-  /** One per gate kind (`buildEvaluators`). */
-  evaluators: readonly GateEvaluator[];
+  /** One per gate kind (`buildEvaluators`), or a run's own, for a judge that spends as the run. */
+  evaluators: readonly GateEvaluator[] | ((runId: string) => readonly GateEvaluator[]);
   verifier?: VerifierSettings;
   /** Gate results reused across passes (default: in memory). */
   cache?: GateCache;
@@ -121,6 +121,8 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
   const evidence = deps.evidence ?? blobEvidenceSink(deps.blobs);
   const now = deps.now ?? Date.now;
   const warn = (text: string) => deps.onWarning?.(text);
+  const evaluatorsFor = (runId: string) =>
+    typeof deps.evaluators === "function" ? deps.evaluators(runId) : deps.evaluators;
 
   async function pass(
     request: GatePassRequest,
@@ -169,7 +171,7 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
       },
       {
         evaluators: [
-          ...deps.evaluators,
+          ...evaluatorsFor(request.runId),
           createAgentrailEvaluator(deps.agentrail ?? { apiKey: undefined }, request.passId),
         ],
         verifier: buildVerifier({
@@ -286,7 +288,7 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
       },
       {
         evaluators: [
-          ...deps.evaluators,
+          ...evaluatorsFor(request.runId),
           createAgentrailEvaluator(deps.agentrail ?? { apiKey: undefined }, request.passId),
         ],
         verifier: buildVerifier({
