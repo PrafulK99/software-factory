@@ -187,6 +187,10 @@ export function createChangeReader(
         (value): Uint8Array | null | { rawSize: number } => {
           if (Array.isArray(value)) return null;
           const f = object(value);
+          // A symlink to a directory, or to nothing, comes back as its target rather than as the
+          // file it points to. Git stores the target as the link's content, so return those bytes,
+          // as the git change reader does.
+          if (f.type === "symlink") return new TextEncoder().encode(string(f.target));
           if (f.type !== "file") return null;
           // The contents API inlines files up to 1 MiB. Null would claim the file doesn't exist.
           if (count(f.size) > 1024 * 1024 || f.encoding === "none")
