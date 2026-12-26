@@ -351,4 +351,24 @@ describe("SessionVaultPanel and SkillsHooksStudio SSR smoke tests", () => {
     expect(pluginsHtml).toContain("PagerDuty");
     expect(pluginsHtml).toContain("Lark");
   });
+
+  it("leaves out the sections it is given no source for, and keeps the connectors", () => {
+    const text = (defaultTab: "guides" | "plugins") =>
+      renderToString(createElement(SkillsHooksStudio, { skills: [], skillsTab: false, defaultTab }))
+        .replace(/<style.*?<\/style>/gs, "")
+        .replace(/<[^>]+>/g, " ");
+    expect(text("guides")).not.toMatch(/skills|hooks|plugin/i);
+    expect(text("plugins")).toContain("PagerDuty");
+    // A connector's own description may mention webhooks
+    expect(text("plugins")).not.toMatch(/skills|\bhooks|plugin/i);
+  });
+
+  it("still says so when a source it does have is empty", () => {
+    const html = (defaultTab: "hooks" | "plugins") =>
+      renderToString(
+        createElement(SkillsHooksStudio, { skills: [], hooks: [], plugins: [], defaultTab }),
+      );
+    expect(html("hooks")).toContain("No worktree hooks declared");
+    expect(html("plugins")).toContain("No workspace plugins installed");
+  });
 });

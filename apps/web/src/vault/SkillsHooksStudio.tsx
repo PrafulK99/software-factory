@@ -22,9 +22,14 @@ import {
 export type StudioTab = "skills" | "guides" | "hooks" | "plugins";
 
 export type SkillsHooksStudioProps = {
+  /** Repository skills and agent guides. */
   skills: readonly SkillEntry[];
-  hooks: readonly HookEntry[];
-  plugins: readonly PluginManifestView[];
+  /** False when nothing reads the repository's skills: an empty tab would say there are none. */
+  skillsTab?: boolean;
+  /** Left out when nothing reads them, which hides the tab. An empty list says there are none. */
+  hooks?: readonly HookEntry[];
+  /** Left out when nothing reads them, which hides the section. */
+  plugins?: readonly PluginManifestView[];
   connectors?: readonly Partial<ConnectorStatusView>[];
   defaultTab?: StudioTab;
   onApproveHookDigest?: (hook: HookEntry) => void;
@@ -54,10 +59,11 @@ const CATEGORY_LABEL: Record<ConnectorCategory, string> = {
 
 export function SkillsHooksStudio({
   skills,
+  skillsTab = true,
   hooks,
   plugins,
   connectors = [],
-  defaultTab = "skills",
+  defaultTab = skillsTab ? "skills" : "guides",
   onApproveHookDigest,
   onConnectConnector,
   className,
@@ -89,21 +95,22 @@ export function SkillsHooksStudio({
   const selectedSkill =
     activeSkillList.find((s) => s.id === selectedSkillId) ?? activeSkillList[0] ?? null;
 
+  const complete = skillsTab && hooks !== undefined && plugins !== undefined;
+  const title = complete ? "Skills, Hooks & Plugin Studio" : "Agent guides and connectors";
+
   return (
     <>
       <style href="sf-skills-hooks-studio" precedence="default">
         {studioCss}
       </style>
-      <section
-        className={["sf-studio", className].filter(Boolean).join(" ")}
-        aria-label="Skills, Hooks, and Plugin Studio"
-      >
+      <section className={["sf-studio", className].filter(Boolean).join(" ")} aria-label={title}>
         <header className="sf-studio__header">
           <div>
-            <h2 className="sf-studio__title">Skills, Hooks &amp; Plugin Studio</h2>
+            <h2 className="sf-studio__title">{title}</h2>
             <p className="sf-muted sf-studio__sub">
-              Inspect repository skills, agent guidelines, committed worktree hooks, declarative MCP
-              plugins, and forge/messaging connectors.
+              {complete
+                ? "Inspect repository skills, agent guidelines, committed worktree hooks, declarative MCP plugins, and forge/messaging connectors."
+                : "Inspect agent guidelines and forge/messaging connectors."}
             </p>
           </div>
           <SegmentedControl<StudioTab>
@@ -116,13 +123,17 @@ export function SkillsHooksStudio({
               setSelectedSkillId(null);
             }}
             options={[
-              { value: "skills", label: "Skills", count: repoSkills.length },
+              ...(skillsTab
+                ? [{ value: "skills" as const, label: "Skills", count: repoSkills.length }]
+                : []),
               { value: "guides", label: "AGENTS.md & Agents", count: agentGuides.length },
-              { value: "hooks", label: "Worktree Hooks", count: hooks.length },
+              ...(hooks
+                ? [{ value: "hooks" as const, label: "Worktree Hooks", count: hooks.length }]
+                : []),
               {
                 value: "plugins",
-                label: "Plugins & Connectors",
-                count: plugins.length + mergedConnectors.length,
+                label: plugins ? "Plugins & Connectors" : "Connectors",
+                count: (plugins?.length ?? 0) + mergedConnectors.length,
               },
             ]}
           />
@@ -220,7 +231,7 @@ export function SkillsHooksStudio({
           </div>
         )}
 
-        {tab === "hooks" && (
+        {tab === "hooks" && hooks && (
           <div className="sf-studio__stack">
             <div className="sf-studio__trust-note" role="note">
               <Badge tone="info">Committed-HEAD trust</Badge>
@@ -298,54 +309,56 @@ export function SkillsHooksStudio({
 
         {tab === "plugins" && (
           <div className="sf-studio__stack">
-            <section aria-label="Declarative workspace plugins" className="sf-studio__section">
-              <h3 className="sf-studio__h">
-                Declarative MCP &amp; Panel Plugins ({plugins.length})
-              </h3>
-              {plugins.length === 0 ? (
-                <EmptyState
-                  title="No workspace plugins installed"
-                  text="Declarative plugins expose MCP tools, resources, or UI panels without arbitrary host shell execution."
-                  bare
-                />
-              ) : (
-                <div className="sf-studio__grid">
-                  {plugins.map((plugin) => {
-                    const check = validatePluginManifest(plugin);
-                    return (
-                      <Card key={plugin.id}>
-                        <CardHeader
-                          title={plugin.name}
-                          description={
-                            <span className="sf-mono">
-                              {plugin.id} · v{plugin.version}
-                            </span>
-                          }
-                          action={
-                            <Badge tone={check.ok ? "success" : "danger"}>
-                              {check.ok ? "Manifest verified" : "Invalid manifest"}
-                            </Badge>
-                          }
-                        />
-                        <CardContent>
-                          <p className="sf-studio__desc">{plugin.description}</p>
-                          <div className="sf-studio__pills">
-                            {plugin.capabilities.map((cap) => (
-                              <Badge key={cap} tone="info">
-                                {cap}
+            {plugins && (
+              <section aria-label="Declarative workspace plugins" className="sf-studio__section">
+                <h3 className="sf-studio__h">
+                  Declarative MCP &amp; Panel Plugins ({plugins.length})
+                </h3>
+                {plugins.length === 0 ? (
+                  <EmptyState
+                    title="No workspace plugins installed"
+                    text="Declarative plugins expose MCP tools, resources, or UI panels without arbitrary host shell execution."
+                    bare
+                  />
+                ) : (
+                  <div className="sf-studio__grid">
+                    {plugins.map((plugin) => {
+                      const check = validatePluginManifest(plugin);
+                      return (
+                        <Card key={plugin.id}>
+                          <CardHeader
+                            title={plugin.name}
+                            description={
+                              <span className="sf-mono">
+                                {plugin.id} · v{plugin.version}
+                              </span>
+                            }
+                            action={
+                              <Badge tone={check.ok ? "success" : "danger"}>
+                                {check.ok ? "Manifest verified" : "Invalid manifest"}
                               </Badge>
-                            ))}
-                            {plugin.mcpServer && (
-                              <Badge tone="purple">{plugin.mcpServer.transport}</Badge>
-                            )}
-                          </div>
-                        </CardContent>
-                      </Card>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+                            }
+                          />
+                          <CardContent>
+                            <p className="sf-studio__desc">{plugin.description}</p>
+                            <div className="sf-studio__pills">
+                              {plugin.capabilities.map((cap) => (
+                                <Badge key={cap} tone="info">
+                                  {cap}
+                                </Badge>
+                              ))}
+                              {plugin.mcpServer && (
+                                <Badge tone="purple">{plugin.mcpServer.transport}</Badge>
+                              )}
+                            </div>
+                          </CardContent>
+                        </Card>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
 
             <section aria-label="Forge and messaging connectors" className="sf-studio__section">
               <div className="sf-studio__conn-head">
