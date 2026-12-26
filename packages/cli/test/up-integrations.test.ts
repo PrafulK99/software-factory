@@ -332,13 +332,13 @@ describe("loadIntegrations", () => {
     const tokens = {
       "slack.app_token": "test-token-xapp-1",
       "slack.bot_token": "test-token-xoxb-1",
-      "intake.slack_app.signing_secret": "test-token-slack-sign",
     };
     const alone = await load(
       slack,
       { hooks: false, sources: slackSources },
       memorySecretStore(tokens),
     );
+    expect(alone.push).toBeUndefined();
     expect(alone.warnings).toEqual([
       "intake sources slack_app take Slack webhooks, and factory up listens for none: pass --hooks-port <n>",
     ]);
@@ -362,6 +362,7 @@ describe("loadIntegrations", () => {
           "-----BEGIN PRIVATE KEY-----\ntest-token-relay\n-----END PRIVATE KEY-----\n",
       }),
     );
+    expect(withRelay.push?.sources.map(({ id }) => id)).toEqual(["alerts"]);
     expect(withRelay.warnings).toEqual([
       "intake sources slack_app take Slack webhooks, and factory up listens for none: pass --hooks-port <n>",
     ]);
@@ -382,6 +383,7 @@ describe("loadIntegrations", () => {
       },
       memorySecretStore({ ...tokens, "linear.token": "test-token-linear" }),
     );
+    expect(withLinear.push?.sources.map(({ id }) => id)).toEqual(["linear_app"]);
     expect(withLinear.warnings).toEqual([
       "intake sources slack_app take Slack webhooks, and factory up listens for none: pass --hooks-port <n>",
     ]);
@@ -394,6 +396,7 @@ describe("loadIntegrations", () => {
       },
       memorySecretStore({ ...tokens, "intake.alerts.signing_secret": "test-token-sentry" }),
     );
+    expect(withSentry.push?.sources.map(({ id }) => id)).toEqual(["alerts"]);
     expect(withSentry.warnings).toEqual([
       "intake sources alerts take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)",
       "intake sources slack_app take Slack webhooks, and factory up listens for none: pass --hooks-port <n>",

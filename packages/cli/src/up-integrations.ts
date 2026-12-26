@@ -244,7 +244,8 @@ export async function loadIntegrations(input: {
 
   // Push intake sources need an id. One without an id has no
   // route to receive deliveries on, so it stays as it was before Wave 3: said, and ignored.
-  const routedSlack = Boolean(config.slack) && wirePush;
+  // Webhook Slack is wired only with --hooks-port: without it the signing secret is unused.
+  const routedSlack = Boolean(config.slack) && wirePush && input.hooks;
   const unrouted = input.sources.filter(
     (s) => (pushType(s.type) || (routedSlack && slackWebhook(s))) && !s.id,
   );
@@ -307,18 +308,9 @@ export async function loadIntegrations(input: {
     const webhookIds = ids.filter(
       (id) => !push.some((s) => s.id === id && s.type === GITHUB_ISSUE_COMMENT),
     );
-    const slackWebhookIds = webhookIds.filter((id) =>
-      push.some((s) => s.id === id && slackWebhook(s)),
-    );
-    const otherWebhookIds = webhookIds.filter((id) => !slackWebhookIds.includes(id));
-    if (!input.hooks && otherWebhookIds.length && relays.length === 0 && linear?.poll !== true)
+    if (!input.hooks && webhookIds.length && relays.length === 0 && linear?.poll !== true)
       warnings.push(
-        `intake sources ${otherWebhookIds.join(", ")} take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)`,
-      );
-    // Slack webhooks need --hooks-port: the relay and Linear polling cannot carry them.
-    if (!input.hooks && slackWebhookIds.length)
-      warnings.push(
-        `intake sources ${slackWebhookIds.join(", ")} take Slack webhooks, and factory up listens for none: pass --hooks-port <n>`,
+        `intake sources ${webhookIds.join(", ")} take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)`,
       );
     let linearSettings: LinearSettings | undefined;
     if (linear) {
@@ -347,6 +339,12 @@ export async function loadIntegrations(input: {
       ...(linearSettings ? { linear: linearSettings } : {}),
     };
   }
+
+  // Slack webhooks need --hooks-port: the relay and Linear polling cannot carry them.
+  if (!input.hooks && wirePush && config.slack && slackWebhooks.length)
+    warnings.push(
+      `intake sources ${[...new Set(slackWebhooks.map((s) => s.id ?? s.type))].join(", ")} take Slack webhooks, and factory up listens for none: pass --hooks-port <n>`,
+    );
 
   // MCP: the servers, and what the profiles grant. Without integrations.mcp, as before, a
   // profile's MCP servers are not given to its agents.
