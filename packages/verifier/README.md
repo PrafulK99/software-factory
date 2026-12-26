@@ -67,7 +67,9 @@ in-container lifetime ends.
   has no discovery options. JS framework detection uses the nearest applicable
   package manifest and recognizes test scripts, Vitest or Jest dependencies,
   and Bun package-manager declarations. JS tools can come from
-  `node_modules/.bin` or the image PATH. The gate uses the workspace's
+  `node_modules/.bin` in the test's package directory or any parent up to the
+  checkout root, nearest first (so runners hoisted to a workspace root are
+  found, as with `npm run`), or from the image PATH. The gate uses the workspace's
   `writeFile` to copy just the selected head tests to base and runs them against
   base code. A workspace without `writeFile` returns an error.
   Baseline assertion failures must pass by identity on head. A pytest or

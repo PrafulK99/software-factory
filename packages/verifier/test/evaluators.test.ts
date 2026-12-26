@@ -1,3 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExecResult } from "@agentrail/gates";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -219,6 +223,111 @@ describe("fail-to-pass gate", () => {
     const outcome = await createFailToPassEvaluator().evaluate(gateContext(spec, { workspace }));
     expect(outcome.result).toBe("inconclusive");
     expect(workspace.exec).not.toHaveBeenCalled();
+  });
+  // Runs the gate's real launcher and reproduce command in a temporary directory tree with
+  // stand-in runners that print their name and the directory they run in.
+  async function launcherFor(path: string, files: Record<string, string>) {
+    const workspace = fakeWorkspace();
+    workspace.exec.mockResolvedValueOnce(exit(127));
+    const outcome = await createFailToPassEvaluator().evaluate(
+      gateContext(spec, {
+        workspace,
+        change: {
+          ...fakeChange,
+          files: [{ path, status: "added", added: 1, removed: 0, binary: false }],
+        },
+        reader: reader({ [path]: "func TestAdd(t *testing.T) {}", ...files }),
+      }),
+    );
+    const command = workspace.exec.mock.calls[0]?.[1];
+    if (!command || !outcome.reproduce) throw Error("the gate ran no test command");
+    // The launcher starts at the checkout root and changes to the test directory itself.
+    expect(command.cwd).toBe(".");
+    const outer = realpathSync(mkdtempSync(join(tmpdir(), "sf-hoisted-")));
+    const root = join(outer, "checkout");
+    mkdirSync(root);
+    const run = (argv: readonly string[], env = { PATH: "/usr/bin:/bin" }) => {
+      const [shell = "", ...args] = argv;
+      return spawnSync(shell, args, { cwd: join(root, command.cwd ?? "."), env, encoding: "utf8" });
+    };
+    return {
+      outer,
+      root,
+      launch: (env?: { PATH: string }) => run(command.argv, env),
+      reproduce: () => run(["/bin/sh", "-c", outcome.reproduce ?? ""]),
+      runner(dir: string, name: string, bin = "vitest") {
+        mkdirSync(join(dir, "node_modules/.bin"), { recursive: true });
+        writeFileSync(
+          join(dir, "node_modules/.bin", bin),
+          `#!/bin/sh\necho ${name} "$(basename "$PWD")"\n`,
+          { mode: 0o755 },
+        );
+      },
+      dispose: () => rmSync(outer, { recursive: true, force: true }),
+    };
+  }
+  const vitestPackage = { "packages/a/package.json": '{"scripts":{"test":"vitest run"}}' };
+
+  it("finds JS test runners from the package directory up to the checkout root, nearest first", async () => {
+    const t = await launcherFor("packages/a/src/add.test.js", vitestPackage);
+    try {
+      mkdirSync(join(t.root, "packages/a"), { recursive: true });
+      // A runner above the checkout root is never used.
+      t.runner(t.outer, "outside");
+      expect(t.launch()).toMatchObject({ status: 127, stdout: "" });
+      // Hoisted to the repository root, as npm and Bun workspaces install it.
+      t.runner(t.root, "root");
+      expect(t.launch().stdout).toBe("root a\n");
+      expect(t.reproduce().stdout).toBe("root a\n");
+      // The package's own runner wins over the hoisted one, as with `npm run`.
+      t.runner(join(t.root, "packages/a"), "package");
+      expect(t.launch().stdout).toBe("package a\n");
+      expect(t.reproduce().stdout).toBe("package a\n");
+    } finally {
+      t.dispose();
+    }
+  });
+
+  it("doesn't search above the checkout root when the test directory is a symlink", async () => {
+    const t = await launcherFor("packages/a/src/add.test.js", vitestPackage);
+    try {
+      // Base has `packages/a -> .`, which checkout staging allows: packages/a is packages.
+      mkdirSync(join(t.root, "packages"));
+      symlinkSync(".", join(t.root, "packages/a"));
+      t.runner(t.outer, "outside");
+      expect(t.launch()).toMatchObject({ status: 127, stdout: "" });
+      // A runner inside the checkout is still found.
+      t.runner(t.root, "root");
+      expect(t.launch().stdout).toBe("root a\n");
+    } finally {
+      t.dispose();
+    }
+  });
+
+  it("refuses a test directory that resolves outside the checkout", async () => {
+    const t = await launcherFor("packages/a/src/add.test.js", vitestPackage);
+    try {
+      mkdirSync(join(t.root, "packages"));
+      symlinkSync(t.outer, join(t.root, "packages/a"));
+      t.runner(t.root, "root");
+      expect(t.launch()).toMatchObject({ status: 126, stdout: "" });
+      expect(t.launch().stderr).toContain("is outside the checkout");
+    } finally {
+      t.dispose();
+    }
+  });
+
+  it("keeps the image's PATH for Go tests", async () => {
+    const t = await launcherFor("pkg/add_test.go", {});
+    try {
+      mkdirSync(join(t.root, "pkg"));
+      // A JavaScript dependency directory can't supply the Go report's python3.
+      t.runner(t.root, "shadow", "python3");
+      t.runner(join(t.root, "pkg"), "shadow", "python3");
+      expect(t.launch({ PATH: "/nonexistent" })).toMatchObject({ status: 127, stdout: "" });
+    } finally {
+      t.dispose();
+    }
   });
 });
 
