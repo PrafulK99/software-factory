@@ -46,7 +46,46 @@ describe("webhook listener", () => {
     await Promise.resolve();
     expect(answered).toBe(false);
     committed.resolve("accepted");
-    expect((await response).status).toBe(200);
+    const accepted = await response;
+    expect(accepted.status).toBe(200);
+    expect(await accepted.text()).toBe("");
+  });
+
+  it("returns a provider reply only after intake accepts the delivery", async () => {
+    const fetch = createHooksHandler({
+      sources: new Set(["alerts"]),
+      async receive() {
+        return {
+          outcome: "accepted",
+          reply: {
+            status: 200,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+            body: "test-challenge",
+          },
+        };
+      },
+    });
+    const accepted = await fetch(
+      new Request("http://localhost/hooks/v1/alerts", { method: "POST", body: "{}" }),
+    );
+    expect(accepted.status).toBe(200);
+    expect(accepted.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await accepted.text()).toBe("test-challenge");
+
+    const refused = createHooksHandler({
+      sources: new Set(["alerts"]),
+      async receive() {
+        return {
+          outcome: "unauthorized",
+          reply: { status: 200, body: "test-challenge" },
+        };
+      },
+    });
+    const unauthorized = await refused(
+      new Request("http://localhost/hooks/v1/alerts", { method: "POST", body: "{}" }),
+    );
+    expect(unauthorized.status).toBe(401);
+    expect(await unauthorized.text()).toBe("");
   });
 
   it("treats unknown routes and oversized bodies as HTTP errors before intake", async () => {

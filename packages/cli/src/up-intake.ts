@@ -15,6 +15,7 @@ import {
   type PushIntakeOptions,
   reader,
   repository,
+  slackAdapter,
 } from "@agentrail/intake";
 import {
   createLinearEffectors,
@@ -37,6 +38,8 @@ type IntakeOptions = Omit<PushIntakeOptions, "adapters"> & {
   relays?: readonly { connection: RelayConnection; endpoint: RelayEndpoint }[];
   linear?: LinearInstallation & { sourceId: string; client: LinearClient; poll?: boolean };
   github?: Connection & { repos: readonly string[]; botLogin?: string };
+  /** `integrations.slack.team`. Webhook Slack sources accept only this workspace. */
+  slackTeam?: string;
   now?: () => number;
   onWarning?: (message: string) => void;
 };
@@ -92,9 +95,32 @@ export function wireIntake(options: IntakeOptions) {
   const { linear, stateDir, now = Date.now, onWarning = () => {} } = options;
   const { github } = options;
   const stopPermissions = new AbortController();
-  const sources = options.sources.filter(
-    ({ type }) => type === GITHUB_ISSUE_COMMENT || /^(sentry|pagerduty|linear)\./.test(type),
-  );
+  const slackTeam = options.slackTeam;
+  const sources = options.sources.flatMap((source) => {
+    if (source.type === GITHUB_ISSUE_COMMENT || /^(sentry|pagerduty|linear)\./.test(source.type))
+      return [source];
+    if (!source.type.startsWith("slack.") || source.filter?.transport !== "webhook") return [];
+    if (!slackTeam) throw Error("Slack webhook sources need integrations.slack");
+    const team = source.filter?.team;
+    if (team !== undefined && team !== slackTeam)
+      throw Error(
+        `intake source ${source.id ?? source.type} filter.team is ${String(team)}, and integrations.slack.team is ${slackTeam}`,
+      );
+    // Bind every webhook Slack source to the configured workspace, as Socket Mode does.
+    return [{ ...source, filter: { ...source.filter, team: slackTeam } }];
+  });
+  const slackIds = [
+    ...new Set(
+      sources
+        .filter((source) => source.type.startsWith("slack."))
+        .map((source) => source.id)
+        .filter((id): id is string => !!id),
+    ),
+  ];
+  if (slackIds.length > 1)
+    throw Error(
+      `Slack webhook sources share one id, so commands and mentions use one route: ${slackIds.join(", ")}`,
+    );
   const commentSources = sources.filter(({ type }) => type === GITHUB_ISSUE_COMMENT);
   if (commentSources.length && !github)
     throw Error("GitHub comment sources need a GitHub connection");
@@ -103,6 +129,8 @@ export function wireIntake(options: IntakeOptions) {
   if (linear) adapters[linear.sourceId] = createLinearSessionAdapter(linear);
   for (const source of commentSources)
     if (source.id) adapters[source.id] = createGitHubCommentAdapter(commentOptions);
+  // Injected so slack.command and slack.app_mention can share one signed route.
+  for (const id of slackIds) adapters[id] = slackAdapter;
   for (const source of sources) {
     if (linearSessionTypes.has(source.type) && (!linear || source.id !== linear.sourceId))
       throw Error("Linear session sources need a configured app installation");
@@ -190,23 +218,25 @@ export function wireIntake(options: IntakeOptions) {
 
     async function receive(delivery: InboundDelivery) {
       const sourceType = routeTypes.get(delivery.sourceId);
-      if (!sourceType) return "rejected" as const;
+      if (!sourceType) return { outcome: "rejected" as const };
       const at = now();
       const result = await intake.processDelivery(delivery, at, directory, coordinator, store);
-      if (!result.ok && !("authenticated" in result)) return "unavailable" as const;
+      if (!result.ok && !("authenticated" in result)) return { outcome: "unavailable" as const };
       if (!result.ok && !result.authenticated) {
         const { sourceId } = delivery;
         const stats = refusals.get(sourceId) ?? { count: 0, reported: 0, reportedAt: -Infinity };
         stats.count = Math.min(stats.count + 1, Number.MAX_SAFE_INTEGER);
         refusals.set(sourceId, stats);
-        return "unauthorized" as const;
+        return { outcome: "unauthorized" as const };
       }
-      if (result.ok && result.value.matches.length) return "accepted" as const;
+      const reply = result.ok ? result.value.reply : undefined;
+      if (result.ok && (result.value.matches.length || reply))
+        return { outcome: "accepted" as const, ...(reply ? { reply } : {}) };
       const written = await coordinator.recordIntake(
         auditRecord(sourceType, delivery, result.ok ? undefined : result.error.code),
       );
-      if (!written.ok) return "unavailable" as const;
-      return result.ok ? ("accepted" as const) : ("rejected" as const);
+      if (!written.ok) return { outcome: "unavailable" as const };
+      return { outcome: result.ok ? ("accepted" as const) : ("rejected" as const) };
     }
 
     const polls: { sourceId: string; run(): Promise<void> }[] = relays.map(
@@ -238,7 +268,7 @@ export function wireIntake(options: IntakeOptions) {
           const result = await relay.process(
             after,
             async (delivery, seq) => {
-              if ((await receive(delivery)) === "unavailable")
+              if ((await receive(delivery)).outcome === "unavailable")
                 throw Error("Relay intake unavailable");
               cursor.save(seq);
               return true;

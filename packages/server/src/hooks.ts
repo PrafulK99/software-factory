@@ -3,6 +3,15 @@ import type { Serve, ServeOptions } from "./serve.ts";
 
 type HookOutcome = "accepted" | "unauthorized" | "rejected" | "unavailable";
 
+/** Slack URL verification needs the challenge in the body. Other sources keep an empty answer. */
+type HookReply = {
+  status: number;
+  headers?: Record<string, string>;
+  body?: string;
+};
+
+type HookReceiveResult = HookOutcome | { outcome: HookOutcome; reply?: HookReply };
+
 type WebhookDelivery = {
   transport: "webhook";
   sourceId: string;
@@ -16,8 +25,12 @@ type HookOptions = {
   now?: () => number;
   maxPendingBodies?: number;
   bodyDeadline?: () => AbortSignal;
-  receive(delivery: WebhookDelivery): Promise<HookOutcome>;
+  receive(delivery: WebhookDelivery): Promise<HookReceiveResult>;
 };
+
+function hookResult(result: HookReceiveResult): { outcome: HookOutcome; reply?: HookReply } {
+  return typeof result === "string" ? { outcome: result } : result;
+}
 
 const statuses: Record<HookOutcome, number> = {
   accepted: 200,
@@ -66,13 +79,21 @@ export function createHooksHandler({
     }
     if (!body) return new Response(null, { status: 413 });
     try {
-      const outcome = await receive({
-        transport: "webhook",
-        sourceId,
-        receivedAt,
-        headers: Object.fromEntries(request.headers),
-        body,
-      });
+      const { outcome, reply } = hookResult(
+        await receive({
+          transport: "webhook",
+          sourceId,
+          receivedAt,
+          headers: Object.fromEntries(request.headers),
+          body,
+        }),
+      );
+      // Only a successful intake may carry a provider reply (Slack's URL challenge).
+      if (outcome === "accepted" && reply)
+        return new Response(reply.body ?? null, {
+          status: reply.status,
+          ...(reply.headers ? { headers: reply.headers } : {}),
+        });
       return new Response(null, { status: statuses[outcome] });
     } catch {
       // Store and coordinator failures can be retried. Never echo request or error details.

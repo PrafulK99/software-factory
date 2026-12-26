@@ -146,7 +146,12 @@ const tracker: Integrations["mcp"] = {
 describe("loadIntegrations", () => {
   const load = async (
     integrations: Integrations | undefined,
-    options: { profile?: boolean; sources?: { id?: string; type: string; filter?: object }[] } = {},
+    options: {
+      profile?: boolean;
+      sources?: { id?: string; type: string; filter?: object }[];
+      pushIntake?: boolean;
+      hooks?: boolean;
+    } = {},
     secrets = memorySecretStore(),
   ) =>
     loadIntegrations({
@@ -155,7 +160,8 @@ describe("loadIntegrations", () => {
       factory: await factoryWith(options.profile === true),
       name: "acme",
       secrets: () => secrets,
-      hooks: true,
+      hooks: options.hooks !== false,
+      ...(options.pushIntake === undefined ? {} : { pushIntake: options.pushIntake }),
     });
 
   it("makes the MCP and VAPID keys once, and reads the same ones at the next start", async () => {
@@ -221,6 +227,163 @@ describe("loadIntegrations", () => {
     );
     expect(loaded.push?.sourceSecrets).toEqual([
       { sourceId: "alerts", secrets: ["test-token-new", "test-token-old"] },
+    ]);
+  });
+
+  it("wires webhook Slack sources that share one id, and needs their signing secret", async () => {
+    const slack = { slack: { team: "TTEST01" } };
+    const sources = [
+      {
+        id: "slack_app",
+        type: "slack.command",
+        filter: { transport: "webhook", command: "/factory" },
+      },
+      { id: "slack_app", type: "slack.app_mention", filter: { transport: "webhook" } },
+    ];
+    const tokens = {
+      "slack.app_token": "test-token-xapp-1",
+      "slack.bot_token": "test-token-xoxb-1",
+    };
+    await expect(load(slack, { sources }, memorySecretStore(tokens))).rejects.toThrow(
+      /intake\.slack_app\.signing_secret/,
+    );
+    const loaded = await load(
+      slack,
+      { sources },
+      memorySecretStore({ ...tokens, "intake.slack_app.signing_secret": "test-token-slack-sign" }),
+    );
+    expect(loaded.push?.sources.map(({ id, type }) => [id, type])).toEqual([
+      ["slack_app", "slack.command"],
+      ["slack_app", "slack.app_mention"],
+    ]);
+    expect(loaded.push?.sourceSecrets).toEqual([
+      { sourceId: "slack_app", secrets: ["test-token-slack-sign"] },
+    ]);
+    expect(loaded.warnings).toEqual([]);
+  });
+
+  it("refuses a Slack webhook filter.team that is not integrations.slack.team", async () => {
+    await expect(
+      load(
+        { slack: { team: "TTEST01" } },
+        {
+          sources: [
+            {
+              id: "slack_app",
+              type: "slack.command",
+              filter: { transport: "webhook", team: "TOTHER1" },
+            },
+          ],
+        },
+        memorySecretStore({
+          "slack.app_token": "test-token-xapp-1",
+          "slack.bot_token": "test-token-xoxb-1",
+          "intake.slack_app.signing_secret": "test-token-slack-sign",
+        }),
+      ),
+    ).rejects.toThrow(/filter\.team is TOTHER1, and integrations\.slack\.team is TTEST01/);
+  });
+
+  it("refuses Slack webhook sources that do not share one id", async () => {
+    await expect(
+      load(
+        { slack: { team: "TTEST01" } },
+        {
+          sources: [
+            { id: "slack_cmd", type: "slack.command", filter: { transport: "webhook" } },
+            { id: "slack_mention", type: "slack.app_mention", filter: { transport: "webhook" } },
+          ],
+        },
+        memorySecretStore({
+          "slack.app_token": "test-token-xapp-1",
+          "slack.bot_token": "test-token-xoxb-1",
+        }),
+      ),
+    ).rejects.toThrow(/share one id/);
+  });
+
+  it("warns that --local and --forge receive no webhook Slack deliveries", async () => {
+    const loaded = await load(
+      { slack: { team: "TTEST01" } },
+      {
+        pushIntake: false,
+        sources: [{ id: "slack_app", type: "slack.command", filter: { transport: "webhook" } }],
+      },
+      memorySecretStore({
+        "slack.app_token": "test-token-xapp-1",
+        "slack.bot_token": "test-token-xoxb-1",
+      }),
+    );
+    expect(loaded.push).toBeUndefined();
+    expect(loaded.warnings).toEqual([
+      expect.stringContaining("take Slack webhooks; --local and --forge receive nothing"),
+    ]);
+  });
+
+  it("warns that webhook Slack needs --hooks-port even with a relay or Linear polling", async () => {
+    const slack = { slack: { team: "TTEST01" } };
+    const slackSources = [
+      {
+        id: "slack_app",
+        type: "slack.command",
+        filter: { transport: "webhook", command: "/factory" },
+      },
+    ];
+    const tokens = {
+      "slack.app_token": "test-token-xapp-1",
+      "slack.bot_token": "test-token-xoxb-1",
+      "intake.slack_app.signing_secret": "test-token-slack-sign",
+    };
+    const alone = await load(
+      slack,
+      { hooks: false, sources: slackSources },
+      memorySecretStore(tokens),
+    );
+    expect(alone.warnings).toEqual([
+      "intake sources slack_app take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)",
+    ]);
+
+    const withRelay = await load(
+      {
+        ...slack,
+        relay: {
+          origin: "https://relay.example.test",
+          endpoints: { alerts: "0123456789abcdef0123456789abcdef" },
+        },
+      },
+      {
+        hooks: false,
+        sources: [...slackSources, { id: "alerts", type: "sentry.issue_alert" }],
+      },
+      memorySecretStore({
+        ...tokens,
+        "intake.alerts.signing_secret": "test-token-sentry",
+        "relay.alerts.private_key":
+          "-----BEGIN PRIVATE KEY-----\ntest-token-relay\n-----END PRIVATE KEY-----\n",
+      }),
+    );
+    expect(withRelay.warnings).toEqual([
+      "intake sources slack_app take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)",
+    ]);
+
+    const withLinear = await load(
+      {
+        ...slack,
+        linear: {
+          source: "linear_app",
+          organization: "00000000-0000-4000-8000-000000000001",
+          app_user: "00000000-0000-4000-8000-000000000002",
+          poll: true,
+        },
+      },
+      {
+        hooks: false,
+        sources: [...slackSources, { id: "linear_app", type: "linear.agent_session_created" }],
+      },
+      memorySecretStore({ ...tokens, "linear.token": "test-token-linear" }),
+    );
+    expect(withLinear.warnings).toEqual([
+      "intake sources slack_app take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)",
     ]);
   });
 });

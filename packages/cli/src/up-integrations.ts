@@ -7,7 +7,7 @@
  *
  * | Configured by | Wires | Secrets |
  * |---|---|---|
- * | `integrations.slack` (`team`) | the Slack app (up-people.ts) | `slack.app_token`, `slack.bot_token` |
+ * | `integrations.slack` (`team`) | the Slack app (up-people.ts); Slack sources with `filter.transport: webhook` also use push intake | `slack.app_token`, `slack.bot_token`; webhook sources also `intake.<source>.signing_secret` |
  * | a `sentry.*`, `pagerduty.*` or `linear.*` intake source with an id | push intake (up-intake.ts): the webhook listener (`--hooks-port`), the relay | `intake.<source>.signing_secret` (one per line, for rotation) |
  * | `github.issue_comment` with an id | GitHub polling and signed webhooks | optional `intake.<source>.signing_secret` for webhooks |
  * | `integrations.relay` (`origin`, `endpoints`) | the relay client for those sources | `relay.<source>.private_key` (PEM, or the PEM in base64) |
@@ -65,7 +65,7 @@ export type WebhookSettings = { id: string; url: string; secret: Uint8Array };
 
 export type IntegrationSettings = {
   slack?: SlackSettings;
-  /** The push sources (Sentry, PagerDuty, Linear, GitHub comments) and their signing secrets. */
+  /** The push sources (Sentry, PagerDuty, Linear, GitHub comments, webhook Slack) and their signing secrets. */
   push?: {
     sources: WorkSourceConfig[];
     sourceSecrets: SourceSecrets[];
@@ -82,6 +82,8 @@ export type IntegrationSettings = {
 
 const pushType = (type: string) =>
   type === GITHUB_ISSUE_COMMENT || /^(sentry|pagerduty|linear)\./.test(type);
+const slackWebhook = (source: WorkSourceConfig) =>
+  source.type.startsWith("slack.") && source.filter?.transport === "webhook";
 /** The intake source types a Linear agent session arrives as: what `integrations.linear` serves. */
 const LINEAR_SESSION_TYPES: ReadonlySet<string> = new Set([
   LINEAR_SESSION_CREATED,
@@ -185,6 +187,11 @@ export async function loadIntegrations(input: {
   secrets: () => SecretStore;
   /** Listens for webhooks (`--hooks-port`). */
   hooks: boolean;
+  /**
+   * Whether push intake is wired. False for `--local` and `--forge`, which have no GitHub
+   * connection for it. Default true.
+   */
+  pushIntake?: boolean;
 }): Promise<IntegrationSettings> {
   const config = input.integrations ?? {};
   const warnings: string[] = [];
@@ -201,19 +208,35 @@ export async function loadIntegrations(input: {
   };
   const out: IntegrationSettings = { warnings };
 
-  // Slack: the app's own two tokens. Its sources ride the one Socket Mode connection.
+  // Slack: the app's own two tokens. Socket Mode sources ride that connection. Webhook sources
+  // share one id, take HTTP signatures, and still need the Slack app.
   const slackSources = input.sources.filter((s) => s.type.startsWith("slack."));
+  const slackWebhooks = slackSources.filter(slackWebhook);
+  const wirePush = input.pushIntake !== false;
   if (config.slack) {
     out.slack = {
       team: config.slack.team,
       appToken: await need("slack.app_token"),
       botToken: await need("slack.bot_token"),
     };
-    for (const s of slackSources)
-      if (s.filter?.transport === "webhook")
-        warnings.push(
-          `intake source ${s.id ?? s.type} asks for Slack webhooks; factory up takes Slack over Socket Mode only, so it receives nothing`,
+    for (const s of slackWebhooks) {
+      const team = s.filter?.team;
+      if (team !== undefined && team !== config.slack.team)
+        throw new Error(
+          `intake source ${s.id ?? s.type} filter.team is ${String(team)}, and integrations.slack.team is ${config.slack.team}`,
         );
+    }
+    const webhookIds = [
+      ...new Set(slackWebhooks.map((s) => s.id).filter((id): id is string => !!id)),
+    ];
+    if (webhookIds.length > 1)
+      throw new Error(
+        `Slack webhook sources share one id, so commands and mentions use one route: ${webhookIds.join(", ")}`,
+      );
+    if (!wirePush && slackWebhooks.length)
+      warnings.push(
+        `intake sources ${slackWebhooks.map((s) => s.id ?? s.type).join(", ")} take Slack webhooks; --local and --forge receive nothing`,
+      );
   } else if (slackSources.length)
     warnings.push(
       `intake sources ${slackSources.map((s) => s.id ?? s.type).join(", ")} need the Slack app (integrations.slack in factory.yaml); they receive nothing`,
@@ -221,12 +244,17 @@ export async function loadIntegrations(input: {
 
   // Push intake sources need an id. One without an id has no
   // route to receive deliveries on, so it stays as it was before Wave 3: said, and ignored.
-  const unrouted = input.sources.filter((s) => pushType(s.type) && !s.id);
+  const routedSlack = Boolean(config.slack) && wirePush;
+  const unrouted = input.sources.filter(
+    (s) => (pushType(s.type) || (routedSlack && slackWebhook(s))) && !s.id,
+  );
   if (unrouted.length)
     warnings.push(
       `intake sources ${[...new Set(unrouted.map((s) => s.type))].join(", ")} have no id, so they have no webhook route and receive nothing: give each an id`,
     );
-  const push = input.sources.filter((s) => pushType(s.type) && s.id);
+  const push = input.sources.filter(
+    (s) => (pushType(s.type) || (routedSlack && slackWebhook(s))) && s.id,
+  );
   const linear = config.linear;
   if (linear && !push.some((s) => s.id === linear.source))
     throw new Error(
@@ -279,9 +307,14 @@ export async function loadIntegrations(input: {
     const webhookIds = ids.filter(
       (id) => !push.some((s) => s.id === id && s.type === GITHUB_ISSUE_COMMENT),
     );
-    if (!input.hooks && webhookIds.length && relays.length === 0 && !(linear?.poll === true))
+    // Slack webhooks need --hooks-port: the relay and Linear polling cannot carry them.
+    const uncovered = webhookIds.filter((id) => {
+      if (push.some((s) => s.id === id && slackWebhook(s))) return true;
+      return relays.length === 0 && linear?.poll !== true;
+    });
+    if (!input.hooks && uncovered.length)
       warnings.push(
-        `intake sources ${webhookIds.join(", ")} take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)`,
+        `intake sources ${uncovered.join(", ")} take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)`,
       );
     let linearSettings: LinearSettings | undefined;
     if (linear) {

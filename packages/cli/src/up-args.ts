@@ -70,9 +70,9 @@ export interface UpArgs {
   factoryMcpOrigin?: string;
   httpsDataSocket?: string;
   /**
-   * Listen for the intake sources' webhooks (Sentry, PagerDuty, Linear) on this port of 127.0.0.1
-   * (`--hooks-port`, P2-39): only `/hooks/v1/<source>`, each delivery checked against its signing
-   * secret. 0 picks a free port.
+   * Listen for the intake sources' webhooks (Sentry, PagerDuty, Linear, Slack) on this port of
+   * 127.0.0.1 (`--hooks-port`, P2-39): only `/hooks/v1/<source>`, each delivery checked against its
+   * signing secret. 0 picks a free port.
    */
   hooksPort?: number;
   /**
@@ -482,10 +482,11 @@ up options:
   --owner-github-id <id>
                      Your numeric GitHub user id for solo-mode PR review attribution (optional;
                      otherwise resolved once and pinned in the state directory).
-  --hooks-port <n>   Listen for intake webhooks (Sentry, PagerDuty, Linear) on 127.0.0.1:<n>, at
-                     /hooks/v1/<source id>. Each source's signing secret is in the credential
+  --hooks-port <n>   Listen for intake webhooks (Sentry, PagerDuty, Linear, Slack) on 127.0.0.1:<n>,
+                     at /hooks/v1/<source id>. Each source's signing secret is in the credential
                      store as intake.<source id>.signing_secret (see factory.yaml's
                      spec.integrations for Slack, Linear, the relay, MCP servers and web push).
+                     Slack webhook slash commands get an empty 200; they do not confirm in Slack.
   --preview-ports <from-to>
                      The ports a run's preview is served on while its attempt runs here (default
                      ${DEFAULT_PREVIEW_PORTS}): on 127.0.0.1 for a solo factory. A team's coordinator

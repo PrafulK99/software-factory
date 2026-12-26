@@ -246,6 +246,7 @@ export async function loadAgentsConfig(
     name: factoryDoc?.metadata?.name ?? "factory",
     secrets: () => textCredentials.secretStore(rt.secrets ?? platformSecretStore()),
     hooks: args.hooksPort !== undefined,
+    pushIntake: !args.local && !args.forge,
   });
   for (const w of integrations.warnings) warn(w);
   const transport = rt.transport ?? outboundTransport;
@@ -389,6 +390,7 @@ export async function loadAgentsConfig(
           sources: pushSettings.sources,
           github: { ...connection, repos, botLogin: bot.login },
           sourceSecrets: pushSettings.sourceSecrets,
+          ...(integrations.slack ? { slackTeam: integrations.slack.team } : {}),
           ...(factoryDoc?.spec?.intake?.admission
             ? { admission: factoryDoc.spec.intake.admission }
             : {}),

@@ -77,6 +77,7 @@ const allowedTestImports = new Set([
   "packages/cli/test/up-findings.test.ts:packages/ledger/test/findings-ledgers.ts",
   "packages/cli/test/up-intake.test.ts:packages/intake/test/fixtures/pagerduty.ts",
   "packages/cli/test/up-intake.test.ts:packages/intake/test/fixtures/sentry.ts",
+  "packages/cli/test/up-intake.test.ts:packages/intake/test/fixtures/slack.ts",
   "packages/cli/test/up-intake.test.ts:packages/linear/test/fixtures/linear.ts",
   "packages/cli/test/up-intake.test.ts:packages/workflow/test/fixture.ts",
   "packages/cli/test/up-lifecycle.test.ts:packages/agent-stage/test/fake-git-proxy.ts",

@@ -23,7 +23,7 @@
  * | context | up-context.ts: the context domain in the engine (solo mode too), and its service for the server |
  * | settings and secrets of the integrations | up-integrations.ts: `spec.integrations` and the push sources in factory.yaml, secrets from up-secrets.ts |
  * | MCP | up-mcp.ts: the broker, the supervised gateway, preflight, each local attempt's binding, the connection routes |
- * | push intake | up-intake.ts: webhooks (`--hooks-port`), the relay, GitHub comments and Linear |
+ * | push intake | up-intake.ts: webhooks (`--hooks-port`), the relay, GitHub comments, Linear and webhook Slack |
  * | people | up-people.ts: the Slack app, the link page, web push, the notification outbox |
  * | factory MCP | up-factory-mcp.ts at `/mcp`: a session claims its own run's attempt (`Dispatcher.claimRun`) |
  * | findings | up-findings.ts: the weekly findings report on this coordinator's timer (P2-44) |
