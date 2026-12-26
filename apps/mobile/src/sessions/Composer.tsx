@@ -1,6 +1,7 @@
 import { StyleSheet, TextInput, View } from "react-native";
 import { Button, SegmentedControl } from "../ui/components/index.ts";
 import { spacing, useMobileTheme } from "../ui/theme.ts";
+import { offersDictation } from "../voice/controller.ts";
 import { voiceAdapters } from "../voice/runtime.ts";
 import { VoiceButton } from "../voice/VoiceButton.tsx";
 import type { DeliveryMode, DetailState, SessionDetailController } from "./detail.ts";
@@ -37,7 +38,9 @@ export function Composer({
         onChangeText={detail.setDraft}
       />
       <View style={styles.actions}>
-        <VoiceButton adapters={voiceAdapters} onTranscript={detail.insertTranscript} />
+        {offersDictation(voiceAdapters) && (
+          <VoiceButton adapters={voiceAdapters} onTranscript={detail.insertTranscript} />
+        )}
         <View style={base.grow} />
         <Button
           label="Send"
