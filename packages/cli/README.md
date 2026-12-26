@@ -100,8 +100,11 @@ Run `factory schemas` after upgrading the CLI or adding a config file. It refres
 paths through `yaml.schemas` in `.vscode/settings.json`. The schema references resolve
 to sibling files offline. Existing plain JSON settings are merged. For a commented
 settings file the CLI prints the mapping to insert. Use `--no-editor` to rely on
-modelines alone. `factory schemas --check` reads without writing and exits 1 if an
-update is needed. Both modes support `--json`.
+modelines alone. Pack-pinned files get no modeline — a pack owns them and
+`factory pack verify` guards their digests, so they are left untouched and rely on the
+editor mapping instead (#431). A malformed `factory.lock` fails the modeline pass
+before any file is modified. `factory schemas --check` reads without writing and
+exits 1 if an update is needed. Both modes support `--json`.
 
 ## `factory plan`
 
