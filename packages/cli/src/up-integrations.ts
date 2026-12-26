@@ -307,14 +307,18 @@ export async function loadIntegrations(input: {
     const webhookIds = ids.filter(
       (id) => !push.some((s) => s.id === id && s.type === GITHUB_ISSUE_COMMENT),
     );
-    // Slack webhooks need --hooks-port: the relay and Linear polling cannot carry them.
-    const uncovered = webhookIds.filter((id) => {
-      if (push.some((s) => s.id === id && slackWebhook(s))) return true;
-      return relays.length === 0 && linear?.poll !== true;
-    });
-    if (!input.hooks && uncovered.length)
+    const slackWebhookIds = webhookIds.filter((id) =>
+      push.some((s) => s.id === id && slackWebhook(s)),
+    );
+    const otherWebhookIds = webhookIds.filter((id) => !slackWebhookIds.includes(id));
+    if (!input.hooks && otherWebhookIds.length && relays.length === 0 && linear?.poll !== true)
       warnings.push(
-        `intake sources ${uncovered.join(", ")} take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)`,
+        `intake sources ${otherWebhookIds.join(", ")} take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)`,
+      );
+    // Slack webhooks need --hooks-port: the relay and Linear polling cannot carry them.
+    if (!input.hooks && slackWebhookIds.length)
+      warnings.push(
+        `intake sources ${slackWebhookIds.join(", ")} take Slack webhooks, and factory up listens for none: pass --hooks-port <n>`,
       );
     let linearSettings: LinearSettings | undefined;
     if (linear) {

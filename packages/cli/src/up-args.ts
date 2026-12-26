@@ -486,7 +486,12 @@ up options:
                      at /hooks/v1/<source id>. Each source's signing secret is in the credential
                      store as intake.<source id>.signing_secret (see factory.yaml's
                      spec.integrations for Slack, Linear, the relay, MCP servers and web push).
-                     Slack webhook slash commands get an empty 200; they do not confirm in Slack.
+                     Slack webhook intake needs a second Slack app in the same workspace with
+                     Socket Mode off. Its signing secret is intake.<source id>.signing_secret,
+                     and its request URLs point at /hooks/v1/<source id>. It must use its own
+                     slash command, not /factory. The existing integrations.slack app keeps
+                     Socket Mode for /factory link, help, cards and approvals. Slack webhook
+                     slash commands get an empty 200; they do not confirm in Slack.
   --preview-ports <from-to>
                      The ports a run's preview is served on while its attempt runs here (default
                      ${DEFAULT_PREVIEW_PORTS}): on 127.0.0.1 for a solo factory. A team's coordinator

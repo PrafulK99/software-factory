@@ -236,7 +236,7 @@ describe("loadIntegrations", () => {
       {
         id: "slack_app",
         type: "slack.command",
-        filter: { transport: "webhook", command: "/factory" },
+        filter: { transport: "webhook", command: "/factory-run" },
       },
       { id: "slack_app", type: "slack.app_mention", filter: { transport: "webhook" } },
     ];
@@ -326,7 +326,7 @@ describe("loadIntegrations", () => {
       {
         id: "slack_app",
         type: "slack.command",
-        filter: { transport: "webhook", command: "/factory" },
+        filter: { transport: "webhook", command: "/factory-run" },
       },
     ];
     const tokens = {
@@ -340,7 +340,7 @@ describe("loadIntegrations", () => {
       memorySecretStore(tokens),
     );
     expect(alone.warnings).toEqual([
-      "intake sources slack_app take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)",
+      "intake sources slack_app take Slack webhooks, and factory up listens for none: pass --hooks-port <n>",
     ]);
 
     const withRelay = await load(
@@ -363,7 +363,7 @@ describe("loadIntegrations", () => {
       }),
     );
     expect(withRelay.warnings).toEqual([
-      "intake sources slack_app take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)",
+      "intake sources slack_app take Slack webhooks, and factory up listens for none: pass --hooks-port <n>",
     ]);
 
     const withLinear = await load(
@@ -383,7 +383,20 @@ describe("loadIntegrations", () => {
       memorySecretStore({ ...tokens, "linear.token": "test-token-linear" }),
     );
     expect(withLinear.warnings).toEqual([
-      "intake sources slack_app take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)",
+      "intake sources slack_app take Slack webhooks, and factory up listens for none: pass --hooks-port <n>",
+    ]);
+
+    const withSentry = await load(
+      slack,
+      {
+        hooks: false,
+        sources: [...slackSources, { id: "alerts", type: "sentry.issue_alert" }],
+      },
+      memorySecretStore({ ...tokens, "intake.alerts.signing_secret": "test-token-sentry" }),
+    );
+    expect(withSentry.warnings).toEqual([
+      "intake sources alerts take webhooks, and factory up listens for none: pass --hooks-port <n> (or configure integrations.relay)",
+      "intake sources slack_app take Slack webhooks, and factory up listens for none: pass --hooks-port <n>",
     ]);
   });
 });

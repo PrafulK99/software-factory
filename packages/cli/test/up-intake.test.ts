@@ -25,7 +25,7 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import { pagerduty } from "../../intake/test/fixtures/pagerduty.ts";
 import { sentry } from "../../intake/test/fixtures/sentry.ts";
-import { slack, slackCommand, slackMention } from "../../intake/test/fixtures/slack.ts";
+import { slackCommand, slackMention } from "../../intake/test/fixtures/slack.ts";
 import {
   appUserId,
   created,
@@ -479,12 +479,14 @@ describe("Slack webhook intake", () => {
   const slackTeam = slackCommand.team_id;
   const slackSource = "slack_app";
   const slackSecret = "test-token-slack-sign";
+  const slackWebhookCommand = { ...slackCommand, command: "/factory-run" };
+  const slackWebhookBody = new URLSearchParams(slackWebhookCommand).toString();
   const slackSources = [
     {
       id: slackSource,
       type: "slack.command",
       workflow,
-      filter: { transport: "webhook", command: "/factory" },
+      filter: { transport: "webhook", command: "/factory-run" },
     },
     {
       id: slackSource,
@@ -532,7 +534,7 @@ describe("Slack webhook intake", () => {
       const unknownRoute = await send("sentry", signed(sentry, "sentry"));
       expect(unknownRoute.status).toBe(404);
 
-      const command = await send(slackSource, signedSlack(slack));
+      const command = await send(slackSource, signedSlack(slackWebhookBody));
       expect(command.status).toBe(200);
       expect(await command.text()).toBe("");
 
@@ -598,7 +600,7 @@ describe("Slack webhook intake", () => {
       now: () => time,
     }).start({ coordinator: db.coordinator, directory: () => slackDirectory });
     try {
-      const other = new URLSearchParams({ ...slackCommand, team_id: "TOTHER1" }).toString();
+      const other = new URLSearchParams({ ...slackWebhookCommand, team_id: "TOTHER1" }).toString();
       const response = await send(slackSource, signedSlack(other));
       expect(response.status).toBe(200);
       expect(await response.text()).toBe("");
