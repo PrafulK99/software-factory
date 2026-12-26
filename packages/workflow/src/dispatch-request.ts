@@ -10,7 +10,7 @@
  * slice of the work (`fanout_partition`), and the run's blackboard as it stood when the request
  * was built (`fanout_blackboard`), each stored as a blob the lease may read.
  */
-import type { AgentStage, ErrorInfo } from "@agentrail/contracts";
+import type { AgentStage, ErrorInfo, WorkItem } from "@agentrail/contracts";
 import type { ChangeStats } from "./cel.ts";
 import type {
   AgentStageOutcome,
@@ -36,7 +36,23 @@ import { remainingLoopBudget } from "./loop-reservation.ts";
 
 import type { Current, RunView } from "./state.ts";
 
-export type RepoInfo = { cloneUrl: string; baseRef: string; baseSha: string };
+export type RepoInfo = {
+  cloneUrl: string;
+  baseRef: string;
+  baseSha: string;
+  /** A pull request head to check out in place of the base (`AgentStageRequest.repo.head`). */
+  head?: { ref: string; sha: string };
+};
+
+/**
+ * Resolves a repository slug to what an agent stage clones. The work item is passed so a resolver
+ * can pin a pull-request work item to the base and head its intake recorded.
+ */
+export type ResolveRepo = (
+  slug: string,
+  signal: AbortSignal,
+  workItem?: WorkItem,
+) => Promise<Result<RepoInfo, RequestBuildError>>;
 
 /** The coordinator uses the agent's existing skill references to skip names during search. */
 export interface AttemptProfileResolution extends ProfileResolution {
@@ -101,6 +117,12 @@ export async function agentIO<T>(
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** The pool an attempt runs in: the pinned one, on recovery too, and its run cap. */
+/** The intake source types whose work item is a pull request to check out at its head (#380). */
+const PULL_REQUEST_SOURCES = new Set([
+  "github.pull_request_opened",
+  "github.pull_request_synchronized",
+]);
+
 export function agentPool(engine: WorkflowEngine, v: RunView, cur: AgentCurrent) {
   const config = engine.config(v.configDigest);
   const stage = config ? agentStageOf(config.definition.spec.stages, cur.stage) : undefined;
@@ -112,7 +134,9 @@ export function agentPool(engine: WorkflowEngine, v: RunView, cur: AgentCurrent)
   // sandboxes reach the coordinator's MCP gateway.
   const profile = r.profile === undefined ? undefined : config.profiles[r.profile];
   const mcp = (profile?.mcp?.length ?? 0) > 0;
-  return { name, limit: spec?.max_concurrent_runs, spec, harness: r.harness, mcp };
+  // A pull request's stage carries a head to check out (`WorkerHello.pullRequestHead`).
+  const prHead = PULL_REQUEST_SOURCES.has(v.workItem.source.type) && { prHead: true as const };
+  return { name, limit: spec?.max_concurrent_runs, spec, harness: r.harness, mcp, ...prHead };
 }
 
 async function text(
@@ -129,7 +153,7 @@ async function text(
 /** The request for a run's current agent attempt, exactly as the one-process scheduler built it. */
 export async function buildRequest(
   engine: WorkflowEngine,
-  resolveRepo: (slug: string, signal: AbortSignal) => Promise<Result<RepoInfo>>,
+  resolveRepo: ResolveRepo,
   v: RunView,
   cur: AgentCurrent,
   signal: AbortSignal,
@@ -163,8 +187,25 @@ export async function buildRequest(
     };
   const slug = v.workItem.repo;
   signal.throwIfAborted();
-  const repo = await resolveRepo(slug, signal);
+  const repo = await resolveRepo(slug, signal, v.workItem);
   if (!repo.ok) return repo;
+  // A pull request's work item is pinned to the head and the base its intake recorded (#380). A
+  // resolver that returns no head, another one, or another base (the default branch's, say)
+  // would have the stage look at the wrong revision or diff against the wrong one.
+  if (
+    PULL_REQUEST_SOURCES.has(v.workItem.source.type) &&
+    (!repo.value.head ||
+      repo.value.head.sha !== v.workItem.params?.head_sha ||
+      repo.value.baseSha !== v.workItem.params?.base_sha)
+  )
+    return {
+      ok: false,
+      error: {
+        code: "pull_request_invalid",
+        message: `the repository resolver did not pin ${slug} to the pull request head and base this work item records (head_sha, base_sha)`,
+        retryable: false,
+      },
+    };
   const decls = config.definition.spec.artifacts ?? {};
   const inputs: ProducedArtifact[] = [];
   for (const ref of stage.inputs ?? []) {
@@ -206,6 +247,15 @@ export async function buildRequest(
           ? `refs/heads/${resources.gitBranch}`
           : branchPushRef(v.runId, branch)
       : undefined;
+  if (repo.value.head && (r.permissions !== "read_only" || pushRef !== undefined))
+    return {
+      ok: false,
+      error: {
+        code: "pull_request_head_read_only",
+        message: `stage ${cur.stage} would check out the head of a pull request but is not read-only: pull request heads can only be inspected. Give the stage permissions read_only and no git/change output.`,
+        retryable: false,
+      },
+    };
   if (branch !== undefined) inputs.push(...(await branchInputs(engine, v, cur, signal)));
   let feedback: AgentStageRequest["feedback"];
   const previous =

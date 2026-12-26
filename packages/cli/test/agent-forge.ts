@@ -10,6 +10,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { Connection } from "@agentrail/intake";
@@ -51,6 +52,9 @@ export type ForgePull = {
   draft: boolean;
   author: string;
   merged: boolean;
+  /** Set on a pull request a contributor opened (`forge.pullRequest`). */
+  labels?: string[];
+  createdAt?: number;
   mergeSha?: string;
   autoMerge?: { mergeMethod: string };
 };
@@ -141,7 +145,9 @@ export async function agentForge(options: {
       body: pr.body,
       draft: pr.draft,
       user: user(pr.author),
-      labels: [],
+      labels: (pr.labels ?? []).map((name, i) => ({ id: 300 + i, name })),
+      created_at: new Date(pr.createdAt ?? clock).toISOString(),
+      updated_at: new Date(pr.createdAt ?? clock).toISOString(),
       head: {
         ref: pr.head,
         sha: headOf(pr),
@@ -464,6 +470,51 @@ export async function agentForge(options: {
       };
       issues.push(issue);
       return issue;
+    },
+    /**
+     * An open pull request a contributor opened: one commit on top of `main` (`files` added),
+     * on branch `branch` and at `refs/pull/<n>/head`, as GitHub serves it. `main` is untouched.
+     */
+    pullRequest(fields: {
+      title: string;
+      author: string;
+      branch: string;
+      files: Record<string, string>;
+      labels?: string[];
+      createdAt?: number;
+    }): ForgePull {
+      const number = issues.length + pulls.length + 1;
+      git(work, ["checkout", "-q", "-b", fields.branch, "main"]);
+      for (const [path, text] of Object.entries(fields.files))
+        writeFileSync(join(work, path), text);
+      git(work, ["add", "-A"]);
+      git(work, [
+        "-c",
+        "user.name=Contributor",
+        "-c",
+        "user.email=contributor@example.test",
+        "commit",
+        "-q",
+        "-m",
+        fields.title,
+      ]);
+      git(work, ["push", "-q", bare, `HEAD:refs/heads/${fields.branch}`]);
+      git(work, ["push", "-q", bare, `HEAD:refs/pull/${number}/head`]);
+      git(work, ["checkout", "-q", "main"]);
+      const pr: ForgePull = {
+        number,
+        title: fields.title,
+        body: "",
+        base: "main",
+        head: fields.branch,
+        draft: false,
+        author: fields.author,
+        merged: false,
+        labels: fields.labels ?? [],
+        createdAt: fields.createdAt ?? Date.now(),
+      };
+      pulls.push(pr);
+      return pr;
     },
     dismissReview(number: number, login: string) {
       const vote = reviews

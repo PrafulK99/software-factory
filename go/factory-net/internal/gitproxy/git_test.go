@@ -215,6 +215,60 @@ func TestRealGit(t *testing.T) {
 	}
 }
 
+// A pull request head (refs/pull/N/head, which a fork's head also gets on the base repository)
+// is fetchable by ref and by commit id through a session that has no push refs.
+func TestRealGitPullRequestHead(t *testing.T) {
+	bin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is missing: cannot exercise git http-backend")
+	}
+	root := t.TempDir()
+	env := append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=factory", "GIT_AUTHOR_EMAIL=test@example.invalid", "GIT_COMMITTER_NAME=factory", "GIT_COMMITTER_EMAIL=test@example.invalid")
+	must := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Dir, cmd.Env = dir, env
+		out, e := cmd.CombinedOutput()
+		if e != nil {
+			t.Fatalf("git %s failed: %v: %s", args[0], e, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	repo := filepath.Join(root, "owner", "project.git")
+	must(root, "init", "--bare", "-b", "main", repo)
+	seed := filepath.Join(root, "seed")
+	must(root, "init", "-b", "main", seed)
+	must(seed, "commit", "--allow-empty", "-m", "base")
+	base := must(seed, "rev-parse", "HEAD")
+	must(seed, "push", repo, "HEAD:refs/heads/main")
+	// The head is on no branch of the base repository, as a fork's would be.
+	must(seed, "commit", "--allow-empty", "-m", "pull request")
+	head := must(seed, "rev-parse", "HEAD")
+	must(seed, "push", repo, "HEAD:refs/pull/1/head")
+	must(seed, "checkout", "-q", base)
+	must(seed, "commit", "--allow-empty", "-m", "main moved on")
+	must(seed, "push", repo, "HEAD:refs/heads/main")
+	backend := cgi.Handler{Path: filepath.Join(must(root, "--exec-path"), "git-http-backend"), Env: []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"}}
+	up := httptest.NewServer(&backend)
+	defer up.Close()
+	p := proxy(t, 4096)
+	req := request(up.URL)
+	req.PushRefs = nil
+	s := open(t, p, req)
+	for name, refspec := range map[string]string{"by commit id": head, "by ref": "+refs/pull/1/head:refs/remotes/origin/pr-head"} {
+		client := filepath.Join(root, "client-"+strings.ReplaceAll(name, " ", "-"))
+		must(root, "init", "-q", client)
+		must(client, "remote", "add", "origin", s.RemoteURL)
+		must(client, "fetch", "-q", "--no-tags", "origin", base)
+		must(client, "fetch", "-q", "--no-tags", "origin", refspec)
+		if got := must(client, "rev-parse", "--verify", head+"^{commit}"); got != head {
+			t.Fatalf("%s: fetched %s, want %s", name, got, head)
+		}
+		must(client, "cat-file", "-e", base)
+		must(client, "merge-base", "--is-ancestor", base, head)
+	}
+}
+
 func TestUploadPackEarlyResponseWhileBodyInFlight(t *testing.T) {
 	chunk := bytes.Repeat([]byte("@"), 64*1024)
 	nextChunk := make(chan struct{})

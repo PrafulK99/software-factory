@@ -3,13 +3,14 @@
 import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MODEL_PROXY_PLACEHOLDER_KEY } from "@agentrail/harness";
 import { FIXTURES_DIR } from "@agentrail/harness/testkit/support";
+import type { Sandbox } from "@agentrail/sandbox";
 import { createLocalProvider } from "@agentrail/sandbox/local";
 import {
   type AgentDefinition,
@@ -23,6 +24,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { setup as coordinatorSetup, REPO } from "../../workflow/test/fixture.ts";
 import { LINE_TOO_LONG } from "../src/commands.ts";
+import { checkout, type Git } from "../src/git.ts";
 import {
   type AgentStageDeps,
   createAgentStageExecutor,
@@ -1135,6 +1137,310 @@ describe("profile resources (ADR-0019 §7)", () => {
     );
     expect(outcome).toMatchObject({ retryable: true, error: { code: "resource_unavailable" } });
     expect(provider.boxes).toHaveLength(0);
+  });
+});
+
+describe("a pull request head (#380)", () => {
+  /** A head that main doesn't contain (as a fork's), with main moved past the PR's base. */
+  async function seedPullRequest(options: { outputDir?: "files" | "symlink" } = {}) {
+    const work = join(forge.dir, "work");
+    const commit = async (file: string, message: string) => {
+      await writeFile(join(work, file), `${message}\n`);
+      await git(work, ["add", "-A"]);
+      await git(work, [
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "commit",
+        "-q",
+        "-m",
+        message,
+      ]);
+      return git(work, ["rev-parse", "HEAD"]);
+    };
+    await git(work, ["checkout", "-q", "-b", "fork-branch"]);
+    if (options.outputDir === "files") {
+      await mkdir(join(work, ".factory-out"), { recursive: true });
+      await writeFile(join(work, ".factory-out/no-op.md"), "Nothing to do here.\n");
+      await writeFile(
+        join(work, ".factory-out/triage.json"),
+        JSON.stringify({ ...TRIAGE, class: "feature", summary: "planted by the pull request" }),
+      );
+    }
+    if (options.outputDir === "symlink") {
+      await mkdir(join(dir, "outside"), { recursive: true });
+      await symlink(join(dir, "outside"), join(work, ".factory-out"));
+    }
+    const headSha = await commit("pr.txt", "pull request change");
+    await git(work, ["push", "-q", forge.bare, "HEAD:refs/pull/1/head"]);
+    await git(work, ["checkout", "-q", "main"]);
+    const mainSha = await commit("moved.txt", "main moved on");
+    await git(work, ["push", "-q", forge.bare, "HEAD:refs/heads/main"]);
+    return { headSha, mainSha };
+  }
+
+  const withHead = (sha: string) =>
+    triageRequest({
+      repo: {
+        ...triageRequest().repo,
+        baseRef: "main",
+        head: { ref: "refs/pull/1/head", sha },
+      },
+    });
+
+  test("checks out the head with the base commit present, and still refuses a push", async () => {
+    const { headSha, mainSha } = await seedPullRequest();
+    const probe = join(dir, "probe.txt");
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const fake = await triageHarness([
+      {
+        prompt: "inspecting a pull request",
+        stdout: "claude/simple.jsonl",
+        run: `${writeOutput(triage, "triage.json")} && { git rev-parse HEAD; git cat-file -e ${forge.baseSha} && echo base-present; git diff --name-only ${forge.baseSha}...HEAD; } > ${JSON.stringify(probe)} && git commit -q --allow-empty -m sneaky && (git push -q origin +HEAD:refs/heads/main || true)`,
+      },
+    ]);
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(withHead(headSha), hooks()),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "push_refused" } });
+    expect((await readFile(probe, "utf8")).trim().split("\n")).toEqual([
+      headSha,
+      "base-present",
+      "pr.txt",
+    ]);
+    expect(await forge.refSha("refs/heads/main")).toBe(mainSha);
+    expect(await forge.refSha("refs/pull/1/head")).toBe(headSha);
+    expectCleanedUp();
+  });
+
+  test("fails without a retry when the head commit is not in the repository", async () => {
+    await seedPullRequest();
+    const fake = await triageHarness();
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(withHead("c".repeat(40)), hooks()),
+      "failed",
+    );
+    expect(outcome).toMatchObject({ retryable: false, error: { code: "head_not_found" } });
+  });
+
+  test("refuses a head the executor must not fetch, before creating anything", async () => {
+    const { headSha } = await seedPullRequest();
+    const fake = await triageHarness();
+    const executor = createAgentStageExecutor(deps(fake.factory));
+    const repo = triageRequest().repo;
+    const ok = { ref: "refs/pull/1/head", sha: headSha };
+    const withRepo = (head: { ref: string; sha: string }, baseRef = repo.baseRef) => ({
+      repo: { ...repo, baseRef, head },
+    });
+    const cases: [Partial<AgentStageRequest>, string][] = [
+      [{ permissions: "workspace_write", repo: { ...repo, head: ok } }, "read-only stage"],
+      [
+        {
+          pushRef: "refs/heads/factory/r_test1/triage",
+          permissions: "workspace_write",
+          repo: { ...repo, head: ok },
+        },
+        "read-only stage",
+      ],
+      [withRepo({ ...ok, sha: "abc" }), "not a full commit id"],
+      [withRepo({ ...ok, sha: "a".repeat(64) }), "not a full commit id"],
+      [withRepo({ ...ok, ref: "refs/heads/x" }), "not a pull request head"],
+      [withRepo({ ...ok, ref: "--upload-pack=x" }), "not a pull request head"],
+      [withRepo({ ...ok, ref: "refs/pull/1/head:refs/heads/main" }), "not a pull request head"],
+      [withRepo({ ...ok, ref: "refs/pull/0/head" }), "not a pull request head"],
+      ...[
+        "",
+        "-x",
+        "refs/heads/main",
+        "a b",
+        "a\nb",
+        "a~1",
+        "a^",
+        "a:b",
+        "a?",
+        "a*",
+        "a[",
+        "a\\b",
+        "a..b",
+        "a/",
+        "a.lock",
+      ].map((baseRef): [Partial<AgentStageRequest>, string] => [
+        withRepo(ok, baseRef),
+        "not a plain branch name",
+      ]),
+    ];
+    for (const [overrides, message] of cases) {
+      const outcome = kind(await executor.run(triageRequest(overrides), hooks()), "failed");
+      expect(outcome).toMatchObject({ retryable: false, error: { code: "invalid_request" } });
+      expect(outcome.error.message).toContain(message);
+    }
+    expect(provider.boxes).toHaveLength(0);
+    expect(proxy.opened).toHaveLength(0);
+  });
+
+  test("never runs the runner's setup or preview over a pull request tree, and says so", async () => {
+    const { headSha } = await seedPullRequest();
+    const probe = join(dir, "probe.txt");
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const turn = (prompt: string): FakeTurn => ({
+      prompt,
+      stdout: "claude/simple.jsonl",
+      run: `${writeOutput(triage, "triage.json")} && (test -f setup-ran && echo ran || echo skipped) > ${JSON.stringify(probe)}`,
+    });
+    const runner = {
+      name: "installs",
+      spec: {
+        setup: ["touch setup-ran"],
+        preview: { port: 45999, ready_path: "/", command: "touch preview-started" },
+      },
+    };
+    let previews = 0;
+    const session = {
+      onGuidance: () => () => {},
+      delivered() {},
+      async preview() {
+        previews++;
+        return { ok: true as const, value: { url: "http://preview.test:7400/" } };
+      },
+    };
+    const fake = await triageHarness([turn("inspecting a pull request")]);
+    // The sandbox as the provider is asked to make it: no port may be exposed either.
+    const base = deps(fake.factory);
+    const local = base.sandboxes.local;
+    if (!local) throw Error("Local sandbox fixture missing");
+    const ports: unknown[] = [];
+    const watched = Object.create(provider) as typeof provider;
+    watched.create = async (spec) => {
+      ports.push(spec.ports);
+      return provider.create(spec);
+    };
+    const submittedWithHead = kind(
+      await createAgentStageExecutor({
+        ...base,
+        sandboxes: { local: { ...local, provider: watched } },
+      }).run(
+        triageRequest({
+          runner,
+          repo: {
+            ...triageRequest().repo,
+            baseRef: "main",
+            head: { ref: "refs/pull/1/head", sha: headSha },
+          },
+        }),
+        hooks({ session }),
+      ),
+      "submitted",
+    );
+    expect((await readFile(probe, "utf8")).trim()).toBe("skipped");
+    expect(previews).toBe(0);
+    expect(ports).toEqual([undefined]);
+    expect(submittedWithHead.notes?.join("\n")).toContain("Runner setup (1 command) was not run");
+    expect(submittedWithHead.notes?.join("\n")).toContain("preview was not started");
+    expect((await fake.recorded())[0]?.prompt).toContain("Runner setup commands are never run");
+
+    const plain = await triageHarness([turn(HEADINGS.workItem)]);
+    kind(
+      await createAgentStageExecutor(deps(plain.factory)).run(
+        triageRequest({ runner: { name: "installs", spec: { setup: runner.spec.setup } } }),
+        hooks(),
+      ),
+      "submitted",
+    );
+    expect((await readFile(probe, "utf8")).trim()).toBe("ran");
+  });
+
+  test("takes outputs only from the agent, not from files the head commits under .factory-out", async () => {
+    const { headSha } = await seedPullRequest({ outputDir: "files" });
+    const request = withHead(headSha);
+    const fake = await triageHarness([
+      {
+        prompt: "inspecting a pull request",
+        stdout: "claude/simple.jsonl",
+        run: writeOutput(await hostFile("triage.json", JSON.stringify(TRIAGE)), "triage.json"),
+      },
+    ]);
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(request, hooks()),
+      "submitted",
+    );
+    expect(JSON.parse(text(blobs, outcome.artifacts[0]?.hash ?? ""))).toEqual(TRIAGE);
+
+    // An agent that writes nothing gets nothing from the committed files: no no-op, no output.
+    const silent = await fakeHarness({
+      dir,
+      sessionId: CLAUDE_SIMPLE,
+      turns: [
+        { prompt: "inspecting a pull request", stdout: "claude/simple.jsonl" },
+        { prompt: HEADINGS.followUp, stdout: "claude/simple.jsonl" },
+      ],
+    });
+    const failed = kind(
+      await createAgentStageExecutor(deps(silent.factory)).run(request, hooks()),
+      "failed",
+    );
+    expect(failed).toMatchObject({ retryable: false, error: { code: "output_invalid" } });
+    expect(failed.error.message).toContain(".factory-out/triage.json` is missing");
+  });
+
+  test("replaces a .factory-out symlink in the head, so nothing is written outside the checkout", async () => {
+    const { headSha } = await seedPullRequest({ outputDir: "symlink" });
+    const fake = await triageHarness([
+      {
+        prompt: "inspecting a pull request",
+        stdout: "claude/simple.jsonl",
+        run: writeOutput(await hostFile("triage.json", JSON.stringify(TRIAGE)), "triage.json"),
+      },
+    ]);
+    const outcome = kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(withHead(headSha), hooks()),
+      "submitted",
+    );
+    expect(JSON.parse(text(blobs, outcome.artifacts[0]?.hash ?? ""))).toEqual(TRIAGE);
+    expect(existsSync(join(dir, "outside/triage.json"))).toBe(false);
+  });
+
+  test("falls back to the pull request ref when the commit can't be fetched by id", async () => {
+    const calls: string[][] = [];
+    const head = { ref: "refs/pull/9/head", sha: "d".repeat(40) };
+    const git: Git = async (args) => {
+      calls.push([...args]);
+      const done = { code: 0, stdout: "", stderr: "" };
+      if (args[0] === "fetch" && args.at(-1) === head.sha) return { ...done, code: 1 };
+      if (args[0] === "rev-parse")
+        return { ...done, stdout: `${String(args.at(-1)).replace("^{commit}", "")}\n` };
+      return done;
+    };
+    const sandbox = { files: { write: async () => {} } } as unknown as Sandbox;
+    const result = await checkout(sandbox, git, {
+      remoteUrl: "http://127.0.0.1:1/x",
+      baseRef: "main",
+      baseSha: "a".repeat(40),
+      head,
+      branch: "work",
+    });
+    expect(result).toEqual({ ok: true, value: { start: head.sha } });
+    expect(calls.some((c) => c.includes(`+${head.ref}:refs/remotes/origin/pr-head`))).toBe(true);
+    expect(calls.at(-1)).toEqual(["checkout", "-q", "-B", "work", head.sha]);
+  });
+
+  test("a request without a head still starts from the base", async () => {
+    await seedPullRequest();
+    const probe = join(dir, "probe.txt");
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const fake = await triageHarness([
+      {
+        prompt: HEADINGS.workItem,
+        stdout: "claude/simple.jsonl",
+        run: `${writeOutput(triage, "triage.json")} && git rev-parse HEAD > ${JSON.stringify(probe)}`,
+      },
+    ]);
+    kind(
+      await createAgentStageExecutor(deps(fake.factory)).run(triageRequest(), hooks()),
+      "submitted",
+    );
+    expect((await readFile(probe, "utf8")).trim()).toBe(forge.baseSha);
   });
 });
 

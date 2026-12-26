@@ -57,6 +57,7 @@ describe("examples", () => {
     expect(named("Factory")).toEqual(["acme-web"]);
     expect(named("WorkflowTemplate").sort()).toEqual([
       "dev.issue-to-pr",
+      "dev.review-pull-request",
       "dev.split-feature",
       "devops.plan-apply",
       "meta.improve",

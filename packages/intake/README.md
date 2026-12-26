@@ -22,6 +22,8 @@ Sources (`WorkSourceConfig`: factory.yaml's `intake.sources`, or a workflow's ow
 | `github.issue_assigned` | `assignee` (default: `botLogin`), `repos` | an open issue assigned to it |
 | `github.issue` | both | either |
 | `github.issue_opened` | `repos` | an issue opened after the source was first seen, asked for by its author |
+| `github.pull_request_opened` | `repos`, `labels`, `authors`, `drafts` | a pull request intake evaluates for the first time |
+| `github.pull_request_synchronized` | `repos`, `labels`, `authors`, `drafts` | a pull request evaluated before, with a new head SHA |
 | `schedule.cron` | `cron`, `title`, `body`, `repo`, `params` | each due time (five-field cron, UTC; `@daily` and friends) |
 
 - **Issues.** One walk of `GET /repos/{repo}/issues` per repository, sorted by update time: open issues the first time, then everything updated since the cursor, so a quiet repository costs one 304. Pull requests in the list are skipped. An observation is a new state of an issue (first seen, or its state, labels or assignees changed); each is recorded once.
@@ -40,6 +42,19 @@ source ~/.nvm/nvm.sh && nvm use
 bunx vitest run packages/intake
 bun test packages/intake
 ```
+
+### Pull requests as work
+
+A plain `github.pull_request` source stays verify-only. The two types above submit a pull request to an agent workflow instead, through `Coordinator.submitWorkItem`. The first matching source wins.
+
+- **Opened and synchronized.** `opened` takes a pull request that was **created after the source was first seen** in that repository (kept in the cursor) and has not been decided yet; enabling the source does not submit the pull requests already open. A draft that becomes ready, or one that gains a required label, is still `opened`. `synchronized` takes a new head SHA of a pull request this intake has already looked at, whether or not a source took the earlier head, so a pull request that existed before the source, or that no `opened` source matched, is the baseline for later pushes.
+- **One run per head.** The same head is decided once. A pull request that is closed and reopened with an unchanged head is not observed again: no event, no new run. A changed base branch or base SHA at an unchanged head starts no new run either, and a submitted run keeps the base it was given. A new head, even one pushed while the pull request was closed, is a new run. (The cursor keeps a closed pull request's entry for 30 days to know that; a reopen after that is a first sight.) If recording a submitted run fails and the base moves before the retry, a custom `admission.dedupe_key` that uses `base_sha` still keeps the key it first rendered for that head.
+- **Params.** The target workflow must declare all seven params, each with a default of the matching type: `pr_number` (number), `base_ref`, `base_sha`, `head_ref`, `head_sha` (strings), `is_fork`, `draft` (booleans). The Coordinator rejects undeclared params or a type mismatch. `is_fork` is true when the head repository differs from the base (case-insensitive) or was deleted. A `when` expression sees `pull_request` (`number`, `title`, `url`, `labels`, `author`, `draft`, `base_ref`, `base_sha`, `head_ref`, `head_sha`, `is_fork`) beside `work` and `event`.
+- **Skips**, each an `ignored` event: `pull_request_draft` (unless a source sets `drafts: true`), `factory_branch` (a same-repository head ref starting with `factory/`: the factory's own pull requests), and the usual `label_missing`, `author_not_listed`, `when_false`, `no_source_matched`.
+- **Dedupe key.** `<host>/<repo>#<number>@<headSha>`, unless `admission.dedupe_key` says otherwise: one run per head.
+- **Admission.** The requester is the pull request's author, under the same role and bot checks as issues (default `requester_roles: ["write"]`, bots ignored). A fork author without write access is `rejected` unless the source lowers `requester_roles`.
+- **Cost and state.** The open pull requests come from the same paged, ETag-conditional list the verifier uses, so a repository both watch is listed once per poll. The cursor keeps one entry per open pull request, and one for 30 days after a complete listing no longer has it; a failed or partial listing prunes nothing. No cursor holds a pull request body: it is read once, just before submitting, and a head that moved since the listing is left to the next poll.
+- **Trust.** Admission checks the pull request's **author**, not whoever pushed a later head. On a fork pull request by an admitted author, anyone with push access to that fork can push code that is then submitted under that author's admission. `head_ref` and `base_ref` are chosen by the author: treat them as data only, never as a command or path.
 
 ## Push sources (Phase 2)
 

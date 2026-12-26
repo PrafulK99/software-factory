@@ -11,6 +11,7 @@ import {
   currentChange,
   gitChangeOf,
   type RepoInfo,
+  type RequestBuildError,
   type Result,
   type RunView,
 } from "@agentrail/workflow";
@@ -18,10 +19,58 @@ import {
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
+const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const PULL_REQUEST_SOURCES = new Set([
+  "github.pull_request_opened",
+  "github.pull_request_synchronized",
+]);
+
+/**
+ * A pull request work item pins the base and head its intake recorded; no GitHub call. `head_ref`
+ * (the contributor's branch, maybe in a fork) is never used: GitHub serves every head, forks
+ * included, at `refs/pull/<n>/head` on the base repository. Bad params fail closed.
+ */
+function pullRequestRepo(
+  cloneUrl: string,
+  params: Record<string, unknown> | undefined,
+): Result<RepoInfo, RequestBuildError> {
+  const p = params ?? {};
+  const bad = (what: string): Result<RepoInfo, RequestBuildError> => ({
+    ok: false,
+    error: {
+      code: "pull_request_invalid",
+      message: `the pull request work item has ${what}`,
+      retryable: false,
+    },
+  });
+  const { pr_number, base_ref, base_sha, head_sha } = p;
+  if (typeof pr_number !== "number" || !Number.isSafeInteger(pr_number) || pr_number < 1)
+    return bad("no valid pr_number");
+  if (typeof base_ref !== "string" || base_ref === "") return bad("no base_ref");
+  if (typeof base_sha !== "string" || !SHA.test(base_sha)) return bad("no valid base_sha");
+  if (typeof head_sha !== "string" || !SHA.test(head_sha)) return bad("no valid head_sha");
+  return {
+    ok: true,
+    value: {
+      cloneUrl,
+      baseRef: base_ref,
+      baseSha: base_sha,
+      head: { ref: `refs/pull/${pr_number}/head`, sha: head_sha },
+    },
+  };
+}
+
 /** The repository's default branch and its head commit, and the HTTPS clone URL. */
 export function repoResolver(github: GitHubClient, host: string) {
   const web = host === "github.com" ? "https://github.com" : `https://${host}`;
-  return async (slug: string, signal: AbortSignal): Promise<Result<RepoInfo>> => {
+  return async (
+    slug: string,
+    signal: AbortSignal,
+    workItem?: { source: { type: string }; params?: Record<string, unknown> },
+  ): Promise<Result<RepoInfo, RequestBuildError>> => {
+    if (workItem && PULL_REQUEST_SOURCES.has(workItem.source.type)) {
+      return pullRequestRepo(`${web}/${slug}.git`, workItem.params);
+    }
     const repo = await github.request(
       `repos/${slug}`,
       (v) => {

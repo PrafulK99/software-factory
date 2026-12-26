@@ -19,6 +19,8 @@ export async function forge() {
   const pulls: FakePR[] = [];
   const fake = await createFakeGitHub({ repos: [{ slug: repo, pulls }] });
   const closed = new Map<number, boolean>();
+  /** `created_at` by number; after 2026-11-25T12:00:30Z unless set. */
+  const created = new Map<number, string>();
   const conditions: (string | null)[] = [];
   let failure: Response | undefined;
   const connection = {
@@ -38,6 +40,12 @@ export async function forge() {
         const open = pulls.filter((pr) => !closed.has(pr.number));
         const data = open.slice(page - 1, page).map((pr) => ({
           ...pr,
+          created_at: created.get(pr.number) ?? "2026-11-25T12:01:00Z",
+          html_url: `https://github.example/${repo}/pull/${pr.number}`,
+          head: {
+            ...pr.head,
+            repo: pr.head.repo === null ? null : { full_name: pr.head.repo ?? repo },
+          },
           draft: pr.draft ?? false,
           labels: pr.labels?.map((name) => ({ name })) ?? [],
         }));
@@ -70,6 +78,7 @@ export async function forge() {
     connection,
     pulls,
     closed,
+    created,
     conditions,
     close: fake.close,
     fail: (r: Response) => {

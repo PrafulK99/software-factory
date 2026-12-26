@@ -64,6 +64,8 @@ export type CheckoutInput = {
   remoteUrl: string;
   baseRef: string;
   baseSha: string;
+  /** A pull request's head to check out instead of the base; the base commit is fetched too. */
+  head?: { ref: string; sha: string };
   /** The ref this attempt pushes to; a previous attempt's work may already be there. */
   pushRef?: string;
   /** The local branch to work on. */
@@ -112,6 +114,31 @@ export async function checkout(
   }
 
   let start = input.baseSha;
+  if (input.head) {
+    const { ref, sha } = input.head;
+    let got = await git(["fetch", "-q", "--no-tags", "origin", sha]);
+    if (got.code !== 0) {
+      got = await git([
+        "fetch",
+        "-q",
+        "--no-tags",
+        "origin",
+        `+${ref}:refs/remotes/origin/pr-head`,
+      ]);
+      if (got.code !== 0) {
+        return fail("git_fetch_failed", `can't fetch the pull request head: ${why(got)}`, true);
+      }
+    }
+    const found = await git(["rev-parse", "--verify", "-q", `${sha}^{commit}`]);
+    if (found.code !== 0 || found.stdout.trim() !== sha) {
+      return fail(
+        "head_not_found",
+        `the pull request head ${sha} is not in the repository (head ref ${ref})`,
+        false,
+      );
+    }
+    start = sha;
+  }
   let continued: string | undefined;
   if (input.pushRef) {
     const previous = await remoteTip(git, input.remoteUrl, input.pushRef);

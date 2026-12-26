@@ -1,0 +1,34 @@
+# An agent reviews a pull request in full repository context (issue #380). The `review_prs` and
+# `review_pr_pushes` intake sources in `factory.yaml` start one run per head commit and fill the
+# params below. The stage is read-only, so the factory checks out the pull request's head
+# (`refs/pull/<n>/head`, fetched from the base repository, so a fork's head works too) with the
+# base commit present: `git diff <base_sha>...HEAD` is the change under review.
+apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: dev.review-pull-request, domain: software, version: 1 }
+spec:
+  # Intake sets every one of these. A param it sends that is not declared here, or whose type
+  # differs from the default, is refused, so keep all seven.
+  params:
+    pr_number: 0
+    base_ref: ""
+    base_sha: ""
+    head_ref: ""
+    head_sha: ""
+    is_fork: false
+    draft: false
+
+  # A pull request head is only ever checked out read-only: a `workspace_write` stage here fails.
+  defaults:
+    permissions: read_only
+    limits: { max_cost_usd: 5, max_minutes: 20 }
+
+  artifacts:
+    review: { type: text/review }
+
+  stages:
+    # The `review` agent needs `Bash(git diff *)` and `Bash(git log *)` in its `tools.allow`:
+    # the read-only defaults (Read, Glob, Grep) cannot compare the head with the base.
+    # `factory init` does not install a `review` agent: copy `examples/agent-files/review.md` to
+    # `.factory/agents/review.md` in the repository, or this stage fails with `agent_not_found`.
+    - { id: review, kind: agent, agent: review, outputs: [review] }

@@ -116,6 +116,8 @@ export async function coordinatorFor(
     engine?: SetupOptions["engine"];
     gates?: SetupOptions["gates"];
     specsFrom?: string;
+    /** The repository resolver, in place of the fixture's (a pull request head, #380). */
+    resolveRepo?: SchedulerOptions["resolveRepo"];
     /**
      * Runs on each coordinator process once it is built, before a restart's startup sweep: what
      * `factory up` attaches after the scheduler exists (the path reservations, P2-40b).
@@ -175,6 +177,7 @@ export async function coordinatorFor(
         ...(options.heldFor ? { heldFor: options.heldFor } : {}),
         ...(options.requestOptions ? { requestOptions: options.requestOptions } : {}),
         ...(options.sessions ? { sessions: options.sessions } : {}),
+        ...(options.resolveRepo ? { resolveRepo: options.resolveRepo } : {}),
       },
     });
   let t = await start(hooked.store);

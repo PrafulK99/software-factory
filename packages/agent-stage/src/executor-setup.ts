@@ -134,7 +134,9 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
   if (!setup.ok) return this.failed(setup.error);
 
   const preview = request.runner.spec.preview;
-  if (preview) {
+  if (preview && request.repo.head) {
+    this.notes.push("The runner's preview was not started: this checkout is a pull request head.");
+  } else if (preview) {
     if (!provider.entry.provider.capabilities().exposedPorts) {
       this.notes.push("This sandbox provider can't expose ports, so the run has no preview.");
     } else if (!this.hooks.session?.preview || !this.sandbox) {
@@ -294,6 +296,50 @@ export function plan(this: Attempt): Step<{ factory: HarnessFactory; provider: C
       false,
     );
   }
+  const head = request.repo.head;
+  if (head) {
+    if (request.permissions !== "read_only" || request.pushRef !== undefined) {
+      return fail(
+        "invalid_request",
+        "a pull request head can only be checked out by a read-only stage with no pushRef",
+        false,
+      );
+    }
+    if (
+      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head.sha) ||
+      head.sha.length !== request.repo.baseSha.length
+    ) {
+      return fail(
+        "invalid_request",
+        `head sha ${head.sha} is not a full commit id of the same kind as baseSha`,
+        false,
+      );
+    }
+    if (!/^refs\/pull\/[1-9][0-9]*\/head$/.test(head.ref)) {
+      return fail(
+        "invalid_request",
+        `head ref ${head.ref} is not a pull request head (refs/pull/<number>/head)`,
+        false,
+      );
+    }
+    const baseRef = request.repo.baseRef;
+    if (
+      baseRef === "" ||
+      baseRef.startsWith("-") ||
+      baseRef.startsWith("refs/") ||
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what it refuses
+      /[\s\x00-\x1f\x7f~^:?*[\\]/.test(baseRef) ||
+      baseRef.includes("..") ||
+      baseRef.endsWith("/") ||
+      baseRef.endsWith(".lock")
+    ) {
+      return fail(
+        "invalid_request",
+        `baseRef ${baseRef} is not a plain branch name, which a pull request head needs`,
+        false,
+      );
+    }
+  }
   const factory = deps.harnesses[request.harness];
   if (!factory) {
     return fail(
@@ -385,7 +431,10 @@ export async function createSandbox(
     delete spec.resources;
   }
   const preview = request.runner.spec.preview;
-  if (preview && this.hooks.session?.preview && caps.exposedPorts) spec.ports = [preview.port];
+  // No port for a pull request's tree (#380): providers act on `ports` when the sandbox is made
+  // (a public route, a relay, a reverse tunnel), before the skipped preview is ever reached.
+  if (preview && !request.repo.head && this.hooks.session?.preview && caps.exposedPorts)
+    spec.ports = [preview.port];
   try {
     const box = await this.wait("sandbox_timeout", "create sandbox", () =>
       this.provision(
@@ -423,6 +472,13 @@ export async function runSetup(
 ): Promise<Step<void>> {
   const commands = this.request.runner.spec.setup ?? [];
   if (commands.length === 0) return ok(undefined);
+  if (this.request.repo.head) {
+    // A pull request's tree is untrusted: its install scripts must not run with the sandbox's egress.
+    this.notes.push(
+      `Runner setup (${commands.length} command${commands.length === 1 ? "" : "s"}) was not run: this checkout is a pull request head.`,
+    );
+    return ok(undefined);
+  }
   const runner = this.request.runner.name;
   const total = commands.length;
   const limitMs = Math.min(

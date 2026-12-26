@@ -11,7 +11,7 @@
  * fake whose `tests` command passes when the head's add() adds. Agents run on the local provider
  * or the SSH provider with the sandbox suite's sshd fixture.
  */
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { HEADINGS } from "@agentrail/agent-stage";
@@ -181,6 +181,10 @@ async function setup(
     prices?: string;
     /** `AgentsRuntime.domains`: the domain packs' ports (#384). */
     domains?: DomainPorts;
+    /** A read-only `review` stage: the shell the fake agent runs in its checkout. */
+    review?: (forge: AgentForge) => string;
+    /** Runs on the fake forge before the factory starts. */
+    beforeStart?: (forge: AgentForge) => void;
   } = {},
 ): Promise<Setup> {
   const forge =
@@ -197,6 +201,7 @@ async function setup(
       },
     }));
   forge.grant(OWNER, "write");
+  options.beforeStart?.(forge);
   const proxy = options.proxy ?? (await startFakeGitProxy(forge.bare));
   const verifier = fakeVerifier(forge.bare);
   const kind = options.harness ?? "claude-code";
@@ -242,6 +247,15 @@ async function setup(
     plan: await fakeHarness({ dir, ...plans.plan }),
     implement: await fakeHarness({ dir, ...plans.implement }),
   };
+  const review =
+    options.review === undefined
+      ? undefined
+      : await fakeHarness({
+          dir,
+          harness: kind,
+          sessionId: session,
+          turns: [{ prompt: HEADINGS.workItem, stdout: simple, run: options.review(forge) }],
+        });
   const checkout = join(dir, "checkout");
   const pool = options.ssh
     ? `{ type: ssh, isolation: vm, config: ${JSON.stringify(sshFixtureConfig())} }`
@@ -265,6 +279,13 @@ async function setup(
       await mkdir(dirname(join(checkout, ".factory", path)), { recursive: true });
       await writeFile(join(checkout, ".factory", path), text);
     }
+  if (review) {
+    await mkdir(join(checkout, ".factory/agents"), { recursive: true });
+    await writeFile(
+      join(checkout, ".factory/agents/review.md"),
+      await readFile(new URL("../../../examples/agent-files/review.md", import.meta.url), "utf8"),
+    );
+  }
   if (options.prices !== undefined) await writeFile(join(checkout, "prices.json"), options.prices);
   const warnings: string[] = [];
   const modelCalls: string[] = [];
@@ -308,6 +329,7 @@ async function setup(
         { preconnect: () => {} },
       ),
       harnesses: (request) => {
+        if (review && request.stage.id === "review") return { [kind]: review.factory };
         const stage = request.stage.id as keyof typeof plans;
         if (!plans[stage]) return {};
         return { [kind]: options.ssh ? sshFakeHarness(plans[stage]) : harness[stage].factory };
@@ -1153,5 +1175,68 @@ describe("factory up --agents: an issue to a merged pull request", () => {
     await agents.modelProxy.tokens.tokenFor(runId, { max_cost_usd: 5 });
     expect(agents.modelProxy.registry.maxUsd(runId)).toBeCloseTo(5 - spent.usd, 9);
     expect(agents.modelProxy.registry.maxTokens(runId)).toBe(DEFAULT_RUN_MAX_TOKENS - spent.tokens);
+  }, 180_000);
+
+  it("reviews a labelled pull request opened after startup, on its head with the base present, once", async () => {
+    const example = await readFile(
+      join(import.meta.dirname, "../../../examples/workflows/dev.review-pull-request.yaml"),
+      "utf8",
+    );
+    const probe = join(dir, "probe.txt");
+    const forgeFile = { "src/math.js": "export const add = (a, b) => a + b;\n" };
+    s = await setup(dir, FIX, {
+      sources: `    sources:
+      - id: review_prs
+        type: github.pull_request_opened
+        filter: { labels: ["factory:review"], repos: [${SLUG}] }
+        workflow: dev.review-pull-request
+`,
+      workflowYaml: example,
+      // The script runs in the stage's checkout: where HEAD is, and whether it can diff the base.
+      review: (forge) =>
+        `{ git rev-parse HEAD; git cat-file -e ${forge.baseSha} && echo base-present; git diff --name-only ${forge.baseSha}...HEAD; } > ${probe} && ${write("review.md", "Looks fine: add() now adds.")}`,
+      beforeStart: (forge) => {
+        forge.pullRequest({
+          title: "Older change",
+          author: OWNER,
+          branch: "older",
+          files: { "OLDER.md": "old\n" },
+          labels: ["factory:review"],
+          createdAt: Date.now() - 3_600_000,
+        });
+      },
+    });
+    const runs = () => api<RunsResponse>(s as Setup, API_ROUTES.runs);
+    // Baseline: the pull request that existed at startup starts nothing.
+    await s.started.agents?.pollOnce();
+    expect(await runs()).toHaveLength(0);
+
+    await new Promise((r) => setTimeout(r, 20));
+    const pr = s.forge.pullRequest({
+      title: "Fix add()",
+      author: OWNER,
+      branch: "fix-add",
+      files: forgeFile,
+      labels: ["factory:review"],
+    });
+    await s.started.agents?.pollOnce();
+    await s.started.source.sync();
+    const started = await runs();
+    expect(started).toHaveLength(1);
+    const runId = started[0]?.id as string;
+    const done = await until(s, runId, (d) => d.run.status === "succeeded", "succeeded");
+
+    const head = s.forge.headOf(pr);
+    expect(head).not.toBe(s.forge.baseSha);
+    expect((await readFile(probe, "utf8")).trim().split("\n")).toEqual([
+      head,
+      "base-present",
+      "src/math.js",
+    ]);
+    expect(done.artifacts?.find((a) => a.type === "text/review")).toBeDefined();
+
+    // The same head, polled again, starts no second run.
+    await s.started.agents?.pollOnce();
+    expect(await runs()).toHaveLength(1);
   }, 180_000);
 });

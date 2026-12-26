@@ -23,7 +23,7 @@ describe("factory validate examples", () => {
   it("reads every YAML file: config, the overlay, pools, events and read models", () => {
     const out = run(["validate", examples, "--json"], { cwd: examples });
     const { files } = JSON.parse(out.stdout) as ValidationReport;
-    expect(files).toHaveLength(39);
+    expect(files).toHaveLength(40);
     expect(files).toEqual(
       expect.arrayContaining([
         "examples/factory.yaml",
@@ -43,7 +43,7 @@ describe("factory validate examples", () => {
     // `factory validate examples/community/<recipe>`). If the parent workspace
     // loaded it, this gate — same metadata.name as examples/gates/secret_scan.yaml,
     // with an invalid spec — would collide and break the parent's validation and
-    // its 39-file inventory.
+    // its 40-file inventory.
     const copy = mkdtempSync(join(tmpdir(), "sf-examples-community-"));
     try {
       const root = join(copy, "examples");
@@ -64,7 +64,7 @@ describe("factory validate examples", () => {
       const report = JSON.parse(out.stdout) as ValidationReport;
       expect(report.problems).toEqual([]);
       expect(out.code).toBe(0);
-      expect(report.files).toHaveLength(39);
+      expect(report.files).toHaveLength(40);
       expect(report.files.some((f) => f.includes("community"))).toBe(false);
     } finally {
       rmSync(copy, { recursive: true, force: true });

@@ -9,6 +9,9 @@
  * - `github.issue`, `filter: { label | labels, assignee?, repos? }`: either.
  * - `github.issue_opened`, `filter: { repos? }`: an issue opened after the source was first seen,
  *   asked for by its author.
+ * - `github.pull_request_opened` / `github.pull_request_synchronized`,
+ *   `filter: { labels?, authors?, drafts?, repos? }`: a pull request the intake sees for the first
+ *   time, or whose head it has seen change. A plain `github.pull_request` source stays verify-only.
  * - `schedule.cron`, `filter: { cron, title?, body?, repo?, params? }`: a work item at each due
  *   time (five-field cron, UTC).
  *
@@ -33,6 +36,9 @@ export const ISSUE_TYPES = [
   "github.issue_assigned",
   ISSUE_OPENED,
 ];
+export const PR_OPENED = "github.pull_request_opened";
+export const PR_SYNCHRONIZED = "github.pull_request_synchronized";
+export const PULL_TYPES = [PR_OPENED, PR_SYNCHRONIZED];
 export const CRON_TYPE = "schedule.cron";
 
 /** One configured source, as factory.yaml (or a workflow's `intake`, with its name) gives it. */
@@ -82,6 +88,15 @@ export type IssueSource = Common & {
   labels: readonly string[];
   assignee?: string;
 };
+export type PullSource = Common & {
+  kind: "pull";
+  repos: readonly string[];
+  /** Any of these (case-insensitive); empty matches every pull request. */
+  labels: readonly string[];
+  /** Lowercased logins; empty matches every author. */
+  authors: readonly string[];
+  drafts: boolean;
+};
 export type CronSource = Common & {
   kind: "cron";
   cron: Cron;
@@ -90,7 +105,7 @@ export type CronSource = Common & {
   repo?: string;
   params?: Record<string, unknown>;
 };
-export type WorkSources = { issues: IssueSource[]; cron: CronSource[] };
+export type WorkSources = { issues: IssueSource[]; pulls: PullSource[]; cron: CronSource[] };
 
 export type CompileInput = {
   sources: readonly WorkSourceConfig[];
@@ -104,6 +119,7 @@ export type CompileInput = {
 };
 
 const ISSUE_KEYS = new Set(["label", "labels", "assignee", "repo", "repos"]);
+const PULL_KEYS = new Set(["label", "labels", "authors", "drafts", "repo", "repos"]);
 const CRON_KEYS = new Set(["cron", "title", "body", "repo", "params"]);
 const WORKFLOW = /^([a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?)(?:@[1-9][0-9]*)?$/;
 const IDENTIFIER = /^[a-z][a-z0-9_]{0,62}$/;
@@ -132,11 +148,12 @@ export function compileWorkSources(
   input: CompileInput,
 ): { ok: true; value: WorkSources } | { ok: false; error: string[] } {
   const errors: string[] = [];
-  const out: WorkSources = { issues: [], cron: [] };
+  const out: WorkSources = { issues: [], pulls: [], cron: [] };
   const seen = new Set<string>();
   for (const [index, source] of input.sources.entries()) {
     const isIssue = ISSUE_TYPES.includes(source.type);
-    if (!isIssue && source.type !== CRON_TYPE) continue;
+    const isPull = PULL_TYPES.includes(source.type);
+    if (!isIssue && !isPull && source.type !== CRON_TYPE) continue;
     const name = source.id ? `source ${source.id}` : `source #${index + 1} (${source.type})`;
     const fail = (why: string) => errors.push(`${name}: ${why}`);
     if (source.id !== undefined && !IDENTIFIER.test(source.id)) {
@@ -149,7 +166,7 @@ export function compileWorkSources(
       continue;
     }
     const filter = (source.filter ?? {}) as Record<string, unknown>;
-    const allowed = isIssue ? ISSUE_KEYS : CRON_KEYS;
+    const allowed = isIssue ? ISSUE_KEYS : isPull ? PULL_KEYS : CRON_KEYS;
     const unknown = Object.keys(filter).filter((k) => !allowed.has(k));
     if (unknown.length) {
       fail(`unknown filter fields (${unknown.join(", ")})`);
@@ -231,6 +248,28 @@ export function compileWorkSources(
           repos: [...new Set(repoList.map(repository))],
           labels: labelList,
           ...(assignee ? { assignee } : {}),
+        });
+      } else if (isPull) {
+        if (filter.label !== undefined && filter.labels !== undefined)
+          throw Error("set label or labels, not both");
+        const labels = filter.label ?? filter.labels;
+        const labelList = labels === undefined ? [] : strings(labels);
+        if (!labelList) throw Error("label(s) must be strings");
+        const authors = filter.authors === undefined ? [] : strings(filter.authors);
+        if (!authors) throw Error("authors must be logins");
+        if (filter.drafts !== undefined && typeof filter.drafts !== "boolean")
+          throw Error("drafts must be true or false");
+        const listed = filter.repos ?? filter.repo;
+        const repoList = listed === undefined ? [...(input.repos ?? [])] : strings(listed);
+        if (!repoList) throw Error("repos must be owner/name strings");
+        if (repoList.length === 0) throw Error("needs filter.repos (owner/name)");
+        out.pulls.push({
+          ...common,
+          kind: "pull",
+          repos: [...new Set(repoList.map(repository))],
+          labels: labelList,
+          authors: authors.map((a) => a.toLowerCase()),
+          drafts: filter.drafts === true,
         });
       } else {
         const cron = parseCron(filter.cron as string);

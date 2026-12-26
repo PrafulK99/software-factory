@@ -359,6 +359,67 @@ describe("R3a M2: a claim id keeps its scope across a restart", () => {
   });
 });
 
+describe("WorkerHello.pullRequestHead: a request with a head goes to workers that check it out", () => {
+  it("refuses the hand-over to a worker without it, whatever the source, and gives it to one with", async () => {
+    const inspect: FactoryDocument = {
+      file: ".factory/workflows/acme.inspect.yaml",
+      data: {
+        apiVersion: "factory/v1beta1",
+        kind: "WorkflowTemplate",
+        metadata: { name: "acme.inspect", version: 1 },
+        spec: {
+          artifacts: { notes: { type: "text/notes" } },
+          stages: [
+            {
+              id: "inspect",
+              kind: "agent",
+              agent: "implementer",
+              permissions: "read_only",
+              outputs: ["notes"],
+            },
+          ],
+        },
+      },
+    };
+    const pools = {
+      local: { providers: [{ type: "docker", isolation: "container" }], max_concurrent_runs: 4 },
+    };
+    const compiled = await compileFactory([factoryYaml({ pools }), runnerYaml, inspect], {
+      loadAgent,
+    });
+    if (!compiled.ok) throw new Error(JSON.stringify(compiled.error));
+    const head = { ref: "refs/pull/7/head", sha: "b".repeat(40) };
+    const c = await coordinatorFor({
+      factory: compiled.value,
+      workflow: "acme.inspect",
+      ttlMs: TTL,
+      // Not a pull request source: only the built request says there is a head.
+      resolveRepo: async (slug) => ({
+        ok: true,
+        value: {
+          cloneUrl: `https://github.example/${slug}.git`,
+          baseRef: "main",
+          baseSha: "a".repeat(40),
+          head,
+        },
+      }),
+    });
+    const alice = c.worker("alice-mbp");
+    const bob = c.worker("bob-mbp");
+    await alice.hello();
+    await bob.hello();
+    expect((await c.dispatcher.hello(bob.node, { ...HELLO, pullRequestHead: true })).ok).toBe(true);
+    const runId = await submit(c, "acme.inspect");
+    expect(await claim(c, alice, "a-1")).toMatchObject({
+      ok: false,
+      error: { code: "not_allowed" },
+    });
+    const b = await claim(c, bob, "b-1");
+    expect(b.ok && b.value?.request.runId).toBe(runId);
+    expect(b.ok && b.value?.request.repo.head).toEqual(head);
+  });
+});
+
 describe("WorkerHello.mcp: MCP attempts go to workers that reach the gateway", () => {
   it("leaves an MCP attempt to a worker that says mcp, and gives a plain one to any", async () => {
     const { c, alice, bob } = await start("acme.mcp");

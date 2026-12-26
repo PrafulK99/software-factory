@@ -8,7 +8,7 @@ import type {
   PathReservations,
   Result,
 } from "../contract.ts";
-import type { AttemptRequestOptions, RepoInfo } from "../dispatch-request.ts";
+import type { AttemptRequestOptions, ResolveRepo } from "../dispatch-request.ts";
 import type { WorkflowEngine } from "../engine.ts";
 import type { ProxyReservation } from "../loop-reservation.ts";
 import type { SessionEventRing } from "../worker-session.ts";
@@ -190,7 +190,7 @@ export type BrokerRenewal =
 
 export type DispatcherOptions = {
   engine: WorkflowEngine;
-  resolveRepo(slug: string, signal: AbortSignal): Promise<Result<RepoInfo>>;
+  resolveRepo: ResolveRepo;
   /**
    * What the coordinator adds to an attempt's request when it builds it (P2-46, ADR-0019 §7–§8):
    * the resolved task profile's archive (`resources`) and the attempt's context (`context`).

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { gitPointer, sha, type TokenProvider } from "@agentrail/github";
+import { type Login, login } from "./issues.ts";
 
 export function repository(value: unknown): string {
   if (
@@ -19,12 +20,26 @@ export interface Connection {
   fetch?: (url: URL, init: RequestInit) => Promise<Response>;
 }
 
+/** What work intake reads from a listed pull request; only parsed when a source needs it. */
+export interface PullInfo {
+  title: string;
+  labels: string[];
+  author: Login;
+  draft: boolean;
+  headRef: string;
+  /** The head repository's full name; null for a deleted fork. */
+  headRepo: string | null;
+  url: string;
+  /** Absent when GitHub's answer has none: the pull request then never counts as newly opened. */
+  createdAt?: string;
+}
 export interface Head {
   number: number;
   sha: string;
   fingerprint: string;
   baseSha: string;
   baseRef: string;
+  pr?: PullInfo;
 }
 export interface Page {
   heads: Head[];
@@ -48,7 +63,26 @@ function string(value: unknown): string {
   return value;
 }
 
-function parseHead(value: unknown): Head {
+function parsePull(pr: Record<string, unknown>, labels: string[]): PullInfo | undefined {
+  try {
+    const head = object(pr.head);
+    const repo = head.repo === null ? null : string(object(head.repo).full_name);
+    return {
+      title: string(pr.title),
+      labels,
+      author: login(pr.user),
+      draft: pr.draft === true,
+      headRef: string(head.ref),
+      headRepo: repo,
+      url: string(pr.html_url),
+      ...(typeof pr.created_at === "string" ? { createdAt: pr.created_at } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function parseHead(value: unknown, details = false): Head {
   const pr = object(value);
   if (
     typeof pr.number !== "number" ||
@@ -63,7 +97,9 @@ function parseHead(value: unknown): Head {
   const baseSha = sha(base.sha),
     baseRef = string(base.ref);
   const head = sha(object(pr.head).sha);
+  const info = details ? parsePull(pr, labels) : undefined;
   return {
+    ...(info ? { pr: info } : {}),
     number: pr.number,
     baseSha,
     baseRef,
@@ -92,6 +128,8 @@ export function reader(
   now: () => number,
   stop: AbortSignal,
   onError: (message: string) => void,
+  /** Repositories whose pull requests also get the fields work intake reads (`Head.pr`). */
+  details: (repo: string) => boolean = () => false,
 ) {
   const base = new URL(connection.baseUrl.replace(/\/?$/, "/"));
   /** One GET. `allow` lists error statuses returned to the caller instead of thrown. */
@@ -170,7 +208,7 @@ export function reader(
         const heads: Head[] = [];
         for (const pr of data) {
           try {
-            heads.push(parseHead(pr));
+            heads.push(parseHead(pr, details(repo)));
           } catch {
             const id = Number.isSafeInteger(pr?.number) ? `#${pr.number}` : "";
             onError(`Skipping malformed pull request in ${repo}${id}`);

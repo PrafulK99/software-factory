@@ -54,6 +54,9 @@ function mismatch(
   const harnesses = said.hello.harnesses;
   if (kind === "agent" && !harnesses.includes("*") && !harnesses.includes(pool.harness))
     return `Worker does not offer harness ${pool.harness}.`;
+  // A pull request's head (#380): never a worker that would ignore it and review the base.
+  if (pool.prHead && !(said.hello.pullRequestHead === true || grant.trusted))
+    return "The stage checks out a pull request head and requires a worker that supports it.";
   if (!pool.mcp) return;
   // An attempt whose profile names MCP servers (Wave 3b): only a worker whose sandboxes reach
   // the coordinator's MCP gateway, as its hello says, or the coordinator's own local worker,

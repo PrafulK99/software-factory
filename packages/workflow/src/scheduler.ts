@@ -70,7 +70,7 @@ import {
   type LeaseAccess,
   LOCAL_GRANT,
 } from "./dispatch.ts";
-import { errorText, type RepoInfo } from "./dispatch-request.ts";
+import { errorText, type ResolveRepo } from "./dispatch-request.ts";
 import { type EffectJob, effectActor, isObserveJob, type ObserveJob, SYSTEM } from "./domain.ts";
 import { gitChangeOf, runStream, type WorkflowEngine } from "./engine.ts";
 import {
@@ -122,7 +122,7 @@ export type SchedulerOptions = {
   ): Pick<GatePassRequest, "artifacts" | "fresh">;
   effectors: readonly Effector[];
   /** The repository an agent stage clones, and its base. */
-  resolveRepo(slug: string, signal: AbortSignal): Promise<Result<RepoInfo>>;
+  resolveRepo: ResolveRepo;
   /** What the coordinator adds to each attempt's request: its resolved profile and context. */
   requestOptions?: DispatcherOptions["requestOptions"];
   /** The live-session ring the dispatcher appends to and the server reads (ADR-0020 §5). */
@@ -292,6 +292,7 @@ export function createScheduler(options: SchedulerOptions) {
             pools: ["*"],
             providers: ["*"],
             harnesses: ["*"],
+            pullRequestHead: true,
             capacity: { agents: maxConcurrent },
           },
           clocks: false,

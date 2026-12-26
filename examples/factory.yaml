@@ -44,6 +44,18 @@ spec:
           authors: ["claude[bot]", "copilot-swe-agent[bot]", "chatgpt-codex-connector[bot]"]
         admission: { ignore_bots: false }
         workflow: verify.pull-request
+      # An agent workflow on pull requests: one run when a pull request is created after this
+      # source is first seen and one per later head commit; pull requests already open then start
+      # no run. Drafts and the factory's own `factory/…` branches are skipped. The
+      # requester is the author, so the admission roles above keep out forks' authors.
+      - id: review_prs
+        type: github.pull_request_opened
+        filter: { labels: ["factory:review"] }
+        workflow: dev.review-pull-request
+      - id: review_pr_pushes
+        type: github.pull_request_synchronized
+        filter: { labels: ["factory:review"] }
+        workflow: dev.review-pull-request
 
   pools:
     laptop:

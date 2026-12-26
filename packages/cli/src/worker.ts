@@ -597,6 +597,7 @@ export async function startWorker(
       pools: args.pools,
       providers,
       harnesses: HARNESSES,
+      pullRequestHead: true,
       ...(coordinator.transport === "https" && { httpsRelay: 1 as const }),
       capacity: { agents: args.capacity },
       ...(rt.reviewSandbox && previews && { reviewPreview: true }),

@@ -39,6 +39,8 @@ intake:
       workflow: verify.pull-request
 ```
 
+A `github.pull_request` source only ever feeds verify-only. To run an agent workflow on pull requests (a reviewer or a triage agent, with the pull request's head checked out read-only), use the `github.pull_request_opened` and `github.pull_request_synchronized` sources described in [`packages/intake/README.md`](../packages/intake/README.md); the two kinds of source can sit side by side in one `factory.yaml`.
+
 A pull request matches on any listed label (case-insensitive) or any author glob. A source with neither list matches every pull request. The full matching rules are in [`packages/verify/README.md`](../packages/verify/README.md).
 
 ## Local mode: `factory gate run --base`

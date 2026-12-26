@@ -69,7 +69,9 @@ function workItemSection(request: AgentStageRequest): string {
     `- Title: ${item.title}`,
     `- Source: ${[item.source.type, item.source.externalId, item.source.url].filter(Boolean).join(" ")}`,
     `- Requester: ${item.requester.displayName ?? item.requester.id} (${item.requester.kind})`,
-    `- Repository: ${request.repo.slug}, base ${request.repo.baseRef} at ${request.repo.baseSha}`,
+    request.repo.head
+      ? `- Repository: ${request.repo.slug}. You are inspecting a pull request: the checked-out head commit is ${request.repo.head.sha} (${request.repo.head.ref}); compare it against the base commit ${request.repo.baseSha} on ${request.repo.baseRef} (for example \`git diff ${request.repo.baseSha}...HEAD\`). Runner setup commands are never run on a pull request head, so dependencies are not installed and there is no build output to expect.`
+      : `- Repository: ${request.repo.slug}, base ${request.repo.baseRef} at ${request.repo.baseSha}`,
   ];
   if (item.labels?.length) metadata.push(`- Labels: ${item.labels.join(", ")}`);
   if (item.class) metadata.push(`- Class (from triage): ${item.class}`);

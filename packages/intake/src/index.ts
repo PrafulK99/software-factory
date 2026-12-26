@@ -122,6 +122,13 @@ export interface PollOptions extends Connection {
   work?: WorkIntakeOptions;
 }
 
+/** The verifier's cursor keeps no work-intake details: they live in the cached pages only. */
+function bare(head: Head): Head {
+  const copy = { ...head };
+  delete copy.pr;
+  return copy;
+}
+
 export function createPoller(options: PollOptions) {
   const repos = [...new Set(options.repos.map(repository))];
   const max = options.concurrency ?? 2;
@@ -147,18 +154,23 @@ export function createPoller(options: PollOptions) {
   }
   const now = options.now ?? Date.now;
   state.throttle.until = Math.min(state.throttle.until, now() + maxRateWaitMs);
+  const pullRepos = new Set(compiled?.pulls.flatMap((s) => s.repos));
   // Old cached pages do not include the base in their fingerprints. Refresh them once.
-  for (const cursor of Object.values(state.repos)) {
+  for (const [repo, cursor] of Object.entries(state.repos)) {
     for (const page of Object.values(cursor.pages)) {
-      if (page.heads.some((h) => !h.baseSha)) page.etag = null;
+      if (page.heads.some((h) => !h.baseSha || (pullRepos.has(repo) && !h.pr))) page.etag = null;
     }
   }
   const controller = new AbortController();
   const signal = controller.signal;
-  const github = reader(options, state.throttle, now, signal, options.onError);
+  const github = reader(options, state.throttle, now, signal, options.onError, (repo) =>
+    pullRepos.has(repo),
+  );
   const busy = new Map<Tracked, Promise<void>>();
   let scanning: Promise<void> | undefined;
   let working: Promise<void> | undefined;
+  // Pages from this scan's complete listings, shared with pull request work intake.
+  const listed = new Map<string, Record<string, Page>>();
   if (options.work) state.work ??= emptyWorkCursor();
   const work =
     options.work && compiled
@@ -173,6 +185,15 @@ export function createPoller(options: PollOptions) {
           now,
           signal,
           onError: options.onError,
+          // A repository the verifier lists is not listed twice: wait for its scan.
+          async listPulls(repo, own) {
+            if (!repos.includes(repo)) {
+              own.pages = await github.list(repo, own.pages);
+              return own.pages;
+            }
+            await scanning?.catch(() => {});
+            return listed.get(repo);
+          },
         })
       : undefined;
   async function knownRunId(repo: string, pr: Tracked) {
@@ -256,7 +277,7 @@ export function createPoller(options: PollOptions) {
         const pr = cursor.pulls[head.number];
         if (!pr) {
           cursor.pulls[head.number] = {
-            head,
+            head: bare(head),
             runId: await verifyRunIdFor(options.host, repo, head.number),
             done: false,
             open: true,
@@ -269,7 +290,7 @@ export function createPoller(options: PollOptions) {
             pr.head.sha !== head.sha ||
             pr.head.baseRef !== head.baseRef ||
             pr.head.baseSha !== head.baseSha;
-          pr.head = head;
+          pr.head = bare(head);
           if (!versionChanged && pr.failures > 0) continue;
           pr.done = false;
           delete pr.lastError;
@@ -308,13 +329,16 @@ export function createPoller(options: PollOptions) {
   }
 
   async function scan() {
+    listed.clear();
     for (const repo of repos) {
       if (signal.aborted || state.throttle.until > now()) break;
       state.repos[repo] ??= { pages: {}, pulls: {}, resolutions: {} };
       const cursor = state.repos[repo];
       try {
         // Reconcile only complete listings. A partial page walk cannot establish a closure.
-        await observe(repo, cursor, await github.list(repo, cursor.pages));
+        const pages = await github.list(repo, cursor.pages);
+        await observe(repo, cursor, pages);
+        listed.set(repo, pages);
       } catch {
         if (!signal.aborted) options.onError(`Could not list open PRs for ${repo}`);
         continue;

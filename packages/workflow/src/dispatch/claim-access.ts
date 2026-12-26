@@ -519,12 +519,17 @@ export async function grantAttempt(
     // request was prepared. The attempt is offered again at once.
     const still = await h.step(() => grantNow(context, worker));
     if (still === undefined) return ended(context, h, it);
-    if (!still.value.ok || !fits(still.value.value, said, spec))
+    // The head as the request carries it, whatever the source (#380): `spec.prHead` is only the
+    // early guess from the work item, and a worker that ignores the head would review the base.
+    const needed = built.ok && built.value.repo.head ? { ...spec, prHead: true as const } : spec;
+    if (!still.value.ok || !fits(still.value.value, said, needed))
       return abandon(context, h, it, {
         why: "released",
-        refusal: still.value.ok
-          ? refuse("not_allowed", `${worker}'s grant no longer allows pool ${pool}.`)
-          : still.value,
+        refusal: !still.value.ok
+          ? still.value
+          : fits(still.value.value, said, spec)
+            ? refuse("not_allowed", `${worker} does not check out a pull request head.`)
+            : refuse("not_allowed", `${worker}'s grant no longer allows pool ${pool}.`),
       });
     const grant = still.value.value;
     if (!built.ok) return failRequest(context, h, it, built.error);

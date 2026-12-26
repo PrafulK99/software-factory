@@ -15,6 +15,8 @@ This directory is laid out like a repo's `.factory/` directory (architecture pla
 | `workflows/perf.optimize.yaml` | `WorkflowTemplate` | A `loop` of `fanout` generations with Pareto selection (§4.1) |
 | `workflows/meta.improve.yaml` | `WorkflowTemplate` | The self-improvement loop (§5.12) |
 | `workflows/verify.pull-request.yaml` | `WorkflowTemplate` | Verify-only mode (§5.5): one `gate` stage with the Milestone 1a gates, for PRs the `verify_prs` intake source in `factory.yaml` matches by label or author |
+| `workflows/dev.review-pull-request.yaml` | `WorkflowTemplate` | An agent workflow started by pull requests: the PR params intake fills, and a read-only stage that checks out the pull request's head, for the `review_prs` and `review_pr_pushes` intake sources in `factory.yaml` |
+| `agent-files/review.md` | agent file | Not a workspace directory (a top-level `agents/` would be read as one). The read-only `review` agent `workflows/dev.review-pull-request.yaml` names. Copy it to `.factory/agents/review.md`; `factory init` installs only `triage`, `plan` and `implement` |
 | `overlay/.factory/workflows/web.issue-to-pr.yaml` | `WorkflowTemplate` | A repo overlay using `extends:` with `add` (§3.3) |
 | `gates/*.yaml` | `Gate` | Reusable gate definitions |
 | `gates/semgrep.yaml` | `Gate` | Offline static analysis: a `command` gate running Semgrep with rules baked into the verifier image |

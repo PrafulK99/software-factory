@@ -218,6 +218,8 @@ export function fakeCoordinator() {
   const items = new Map<string, string>();
   const submitted: WorkItemRequest[] = [];
   const recorded: IntakeEventReceivedPayload[] = [];
+  /** Intake events by delivery id: the engine refuses a repeated key with another body. */
+  const receipts = new Map<string, string>();
   const failSubmit: string[] = [];
   const failRecord: string[] = [];
   let ids = 0;
@@ -241,6 +243,14 @@ export function fakeCoordinator() {
     async recordIntake(payload: IntakeEventReceivedPayload): Promise<Result<void>> {
       const message = failRecord.shift();
       if (message) return { ok: false, error: { code: "unavailable", message } };
+      const body = JSON.stringify(payload);
+      const seen = receipts.get(payload.deliveryId);
+      if (seen !== undefined) {
+        return seen === body
+          ? { ok: true, value: undefined }
+          : { ok: false, error: { code: "unavailable", message: "key conflict" } };
+      }
+      receipts.set(payload.deliveryId, body);
       recorded.push(payload);
       return { ok: true, value: undefined };
     },
